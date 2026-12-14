@@ -648,6 +648,7 @@ func (k *Kernel) StateFields() []string {
 		"NvidiaDriverVersion",
 		"AllowSUID",
 		"IOUringEnabled",
+		"LandlockEnabled",
 		"MaxKeySetSize",
 		"HostNamePoller",
 		"DomainNamePoller",
@@ -713,9 +714,10 @@ func (k *Kernel) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(50, &k.NvidiaDriverVersion)
 	stateSinkObject.SaveBool(51, &k.AllowSUID)
 	stateSinkObject.SaveBool(52, &k.IOUringEnabled)
-	stateSinkObject.Save(53, &k.MaxKeySetSize)
-	stateSinkObject.Save(54, &k.HostNamePoller)
-	stateSinkObject.Save(55, &k.DomainNamePoller)
+	stateSinkObject.SaveBool(53, &k.LandlockEnabled)
+	stateSinkObject.Save(54, &k.MaxKeySetSize)
+	stateSinkObject.Save(55, &k.HostNamePoller)
+	stateSinkObject.Save(56, &k.DomainNamePoller)
 	stateSinkObject.SaveValue(27, danglingEndpointsValue)
 }
 
@@ -775,9 +777,10 @@ func (k *Kernel) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(50, &k.NvidiaDriverVersion)
 	stateSourceObject.LoadBool(51, &k.AllowSUID)
 	stateSourceObject.LoadBool(52, &k.IOUringEnabled)
-	stateSourceObject.Load(53, &k.MaxKeySetSize)
-	stateSourceObject.Load(54, &k.HostNamePoller)
-	stateSourceObject.Load(55, &k.DomainNamePoller)
+	stateSourceObject.LoadBool(53, &k.LandlockEnabled)
+	stateSourceObject.Load(54, &k.MaxKeySetSize)
+	stateSourceObject.Load(55, &k.HostNamePoller)
+	stateSourceObject.Load(56, &k.DomainNamePoller)
 	stateSourceObject.LoadValueTo(27, (*[]tcpip.Endpoint)(nil), k)
 }
 
@@ -1431,6 +1434,62 @@ func (o *OldRSeqCriticalRegion) afterLoad(context.Context) {}
 func (o *OldRSeqCriticalRegion) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &o.CriticalSection)
 	stateSourceObject.Load(1, &o.Restart)
+}
+
+func (f *SyscallFilter) StateTypeName() string {
+	return "pkg/sentry/kernel.SyscallFilter"
+}
+
+func (f *SyscallFilter) StateFields() []string {
+	return []string{
+		"program",
+		"fixed",
+	}
+}
+
+func (f *SyscallFilter) beforeSave() {}
+
+// +checklocksignore
+func (f *SyscallFilter) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.program)
+	stateSinkObject.Save(1, &f.fixed)
+}
+
+func (f *SyscallFilter) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *SyscallFilter) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.program)
+	stateSourceObject.Load(1, &f.fixed)
+}
+
+func (f *fixedSyscallActions) StateTypeName() string {
+	return "pkg/sentry/kernel.fixedSyscallActions"
+}
+
+func (f *fixedSyscallActions) StateFields() []string {
+	return []string{
+		"auditNumber",
+		"actions",
+	}
+}
+
+func (f *fixedSyscallActions) beforeSave() {}
+
+// +checklocksignore
+func (f *fixedSyscallActions) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.SaveUint32(0, &f.auditNumber)
+	stateSinkObject.Save(1, &f.actions)
+}
+
+func (f *fixedSyscallActions) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fixedSyscallActions) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint32(0, &f.auditNumber)
+	stateSourceObject.Load(1, &f.actions)
 }
 
 func (ts *taskSeccomp) StateTypeName() string {
@@ -2624,6 +2683,27 @@ func (r *runInterruptAfterSignalDeliveryStop) afterLoad(context.Context) {}
 func (r *runInterruptAfterSignalDeliveryStop) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 }
 
+func (r *runSyscallAfterPtraceEventSeccomp) StateTypeName() string {
+	return "pkg/sentry/kernel.runSyscallAfterPtraceEventSeccomp"
+}
+
+func (r *runSyscallAfterPtraceEventSeccomp) StateFields() []string {
+	return []string{}
+}
+
+func (r *runSyscallAfterPtraceEventSeccomp) beforeSave() {}
+
+// +checklocksignore
+func (r *runSyscallAfterPtraceEventSeccomp) StateSave(stateSinkObject state.Sink) {
+	r.beforeSave()
+}
+
+func (r *runSyscallAfterPtraceEventSeccomp) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (r *runSyscallAfterPtraceEventSeccomp) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+}
+
 func (r *runSyscallAfterSyscallEnterStop) StateTypeName() string {
 	return "pkg/sentry/kernel.runSyscallAfterSyscallEnterStop"
 }
@@ -3332,6 +3412,8 @@ func init() {
 	state.RegisterNoHooks((*ptraceStop)(nil))
 	state.RegisterNoHooks((*runPtraceAfterExecveCredsLock)(nil))
 	state.RegisterNoHooks((*OldRSeqCriticalRegion)(nil))
+	state.RegisterNoHooks((*SyscallFilter)(nil))
+	state.RegisterNoHooks((*fixedSyscallActions)(nil))
 	state.RegisterNoHooks((*taskSeccomp)(nil))
 	state.RegisterNoHooks((*runSeccompAfterExecveCredsLock)(nil))
 	state.RegisterNoHooks((*sessionList)(nil))
@@ -3366,6 +3448,7 @@ func init() {
 	state.RegisterNoHooks((*frozenStop)(nil))
 	state.RegisterNoHooks((*runInterrupt)(nil))
 	state.RegisterNoHooks((*runInterruptAfterSignalDeliveryStop)(nil))
+	state.RegisterNoHooks((*runSyscallAfterPtraceEventSeccomp)(nil))
 	state.RegisterNoHooks((*runSyscallAfterSyscallEnterStop)(nil))
 	state.RegisterNoHooks((*runSyscallAfterSysemuStop)(nil))
 	state.RegisterNoHooks((*runSyscallReinvoke)(nil))

@@ -244,6 +244,7 @@ func (rf *regularFile) StateFields() []string {
 		"memfd",
 		"huge",
 		"size",
+		"pages",
 	}
 }
 
@@ -262,6 +263,7 @@ func (rf *regularFile) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(7, &rf.memfd)
 	stateSinkObject.SaveBool(8, &rf.huge)
 	stateSinkObject.Save(9, &rf.size)
+	stateSinkObject.Save(10, &rf.pages)
 }
 
 func (rf *regularFile) afterLoad(context.Context) {}
@@ -278,6 +280,7 @@ func (rf *regularFile) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.LoadBool(7, &rf.memfd)
 	stateSourceObject.LoadBool(8, &rf.huge)
 	stateSourceObject.Load(9, &rf.size)
+	stateSourceObject.Load(10, &rf.pages)
 }
 
 func (fd *regularFileFD) StateTypeName() string {
@@ -593,6 +596,7 @@ func (i *inode) StateFields() []string {
 		"locks",
 		"writeCount",
 		"watches",
+		"landlock",
 		"impl",
 	}
 }
@@ -621,7 +625,8 @@ func (i *inode) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(14, &i.locks)
 	stateSinkObject.Save(15, &i.writeCount)
 	stateSinkObject.Save(16, &i.watches)
-	stateSinkObject.Save(17, &i.impl)
+	stateSinkObject.Save(17, &i.landlock)
+	stateSinkObject.Save(18, &i.impl)
 	stateSinkObject.SaveValue(4, accessACLValue)
 	stateSinkObject.SaveValue(5, defaultACLValue)
 }
@@ -645,7 +650,8 @@ func (i *inode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(14, &i.locks)
 	stateSourceObject.Load(15, &i.writeCount)
 	stateSourceObject.Load(16, &i.watches)
-	stateSourceObject.Load(17, &i.impl)
+	stateSourceObject.Load(17, &i.landlock)
+	stateSourceObject.Load(18, &i.impl)
 	stateSourceObject.LoadValueTo(4, (**vfs.PosixACL)(nil), i)
 	stateSourceObject.LoadValueTo(5, (**vfs.PosixACL)(nil), i)
 }

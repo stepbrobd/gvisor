@@ -656,6 +656,7 @@ func (i *InodeWatches) StateTypeName() string {
 func (i *InodeWatches) StateFields() []string {
 	return []string{
 		"watches",
+		"landlock",
 	}
 }
 
@@ -665,6 +666,7 @@ func (i *InodeWatches) beforeSave() {}
 func (i *InodeWatches) StateSave(stateSinkObject state.Sink) {
 	i.beforeSave()
 	stateSinkObject.Save(0, &i.watches)
+	stateSinkObject.Save(1, &i.landlock)
 }
 
 func (i *InodeWatches) afterLoad(context.Context) {}
@@ -672,6 +674,7 @@ func (i *InodeWatches) afterLoad(context.Context) {}
 // +checklocksignore
 func (i *InodeWatches) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &i.watches)
+	stateSourceObject.Load(1, &i.landlock)
 }
 
 func (i *InodeAnonymous) StateTypeName() string {
@@ -750,6 +753,7 @@ func (fs *Filesystem) StateFields() []string {
 		"cachedDentriesLen",
 		"MaxCachedDentries",
 		"NoNegativeDentries",
+		"LookupBeforeCreate",
 		"root",
 	}
 }
@@ -766,7 +770,8 @@ func (fs *Filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveUint64(4, &fs.cachedDentriesLen)
 	stateSinkObject.SaveUint64(5, &fs.MaxCachedDentries)
 	stateSinkObject.SaveBool(6, &fs.NoNegativeDentries)
-	stateSinkObject.Save(7, &fs.root)
+	stateSinkObject.SaveBool(7, &fs.LookupBeforeCreate)
+	stateSinkObject.Save(8, &fs.root)
 }
 
 func (fs *Filesystem) afterLoad(context.Context) {}
@@ -780,7 +785,8 @@ func (fs *Filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.LoadUint64(4, &fs.cachedDentriesLen)
 	stateSourceObject.LoadUint64(5, &fs.MaxCachedDentries)
 	stateSourceObject.LoadBool(6, &fs.NoNegativeDentries)
-	stateSourceObject.Load(7, &fs.root)
+	stateSourceObject.LoadBool(7, &fs.LookupBeforeCreate)
+	stateSourceObject.Load(8, &fs.root)
 }
 
 func (d *Dentry) StateTypeName() string {

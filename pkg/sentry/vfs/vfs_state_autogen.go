@@ -846,6 +846,8 @@ func (fs *Filesystem) StateFields() []string {
 		"FilesystemRefs",
 		"vfs",
 		"fsType",
+		"landlockObjects",
+		"landlockDetached",
 		"impl",
 	}
 }
@@ -858,7 +860,9 @@ func (fs *Filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &fs.FilesystemRefs)
 	stateSinkObject.Save(1, &fs.vfs)
 	stateSinkObject.Save(2, &fs.fsType)
-	stateSinkObject.Save(3, &fs.impl)
+	stateSinkObject.Save(3, &fs.landlockObjects)
+	stateSinkObject.SaveBool(4, &fs.landlockDetached)
+	stateSinkObject.Save(5, &fs.impl)
 }
 
 func (fs *Filesystem) afterLoad(context.Context) {}
@@ -868,7 +872,9 @@ func (fs *Filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.Load(0, &fs.FilesystemRefs)
 	stateSourceObject.Load(1, &fs.vfs)
 	stateSourceObject.Load(2, &fs.fsType)
-	stateSourceObject.Load(3, &fs.impl)
+	stateSourceObject.Load(3, &fs.landlockObjects)
+	stateSourceObject.LoadBool(4, &fs.landlockDetached)
+	stateSourceObject.Load(5, &fs.impl)
 }
 
 func (p *PrependPathAtVFSRootError) StateTypeName() string {
@@ -1043,7 +1049,6 @@ func (i *Inotify) StateFields() []string {
 		"id",
 		"queue",
 		"events",
-		"scratch",
 		"nextWatchMinusOne",
 		"watches",
 	}
@@ -1061,9 +1066,8 @@ func (i *Inotify) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveUint64(4, &i.id)
 	stateSinkObject.Save(5, &i.queue)
 	stateSinkObject.Save(6, &i.events)
-	stateSinkObject.Save(7, &i.scratch)
-	stateSinkObject.SaveInt32(8, &i.nextWatchMinusOne)
-	stateSinkObject.Save(9, &i.watches)
+	stateSinkObject.SaveInt32(7, &i.nextWatchMinusOne)
+	stateSinkObject.Save(8, &i.watches)
 }
 
 func (i *Inotify) afterLoad(context.Context) {}
@@ -1077,9 +1081,8 @@ func (i *Inotify) StateLoad(ctx context.Context, stateSourceObject state.Source)
 	stateSourceObject.LoadUint64(4, &i.id)
 	stateSourceObject.Load(5, &i.queue)
 	stateSourceObject.Load(6, &i.events)
-	stateSourceObject.Load(7, &i.scratch)
-	stateSourceObject.LoadInt32(8, &i.nextWatchMinusOne)
-	stateSourceObject.Load(9, &i.watches)
+	stateSourceObject.LoadInt32(7, &i.nextWatchMinusOne)
+	stateSourceObject.Load(8, &i.watches)
 }
 
 func (w *Watches) StateTypeName() string {
@@ -1151,10 +1154,7 @@ func (e *Event) StateTypeName() string {
 func (e *Event) StateFields() []string {
 	return []string{
 		"eventEntry",
-		"wd",
-		"mask",
-		"cookie",
-		"len",
+		"hdr",
 		"name",
 	}
 }
@@ -1165,11 +1165,8 @@ func (e *Event) beforeSave() {}
 func (e *Event) StateSave(stateSinkObject state.Sink) {
 	e.beforeSave()
 	stateSinkObject.Save(0, &e.eventEntry)
-	stateSinkObject.SaveInt32(1, &e.wd)
-	stateSinkObject.SaveUint32(2, &e.mask)
-	stateSinkObject.SaveUint32(3, &e.cookie)
-	stateSinkObject.SaveUint32(4, &e.len)
-	stateSinkObject.Save(5, &e.name)
+	stateSinkObject.Save(1, &e.hdr)
+	stateSinkObject.Save(2, &e.name)
 }
 
 func (e *Event) afterLoad(context.Context) {}
@@ -1177,11 +1174,330 @@ func (e *Event) afterLoad(context.Context) {}
 // +checklocksignore
 func (e *Event) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &e.eventEntry)
-	stateSourceObject.LoadInt32(1, &e.wd)
-	stateSourceObject.LoadUint32(2, &e.mask)
-	stateSourceObject.LoadUint32(3, &e.cookie)
-	stateSourceObject.LoadUint32(4, &e.len)
-	stateSourceObject.Load(5, &e.name)
+	stateSourceObject.Load(1, &e.hdr)
+	stateSourceObject.Load(2, &e.name)
+}
+
+func (l *landlockLayerAccess) StateTypeName() string {
+	return "pkg/sentry/vfs.landlockLayerAccess"
+}
+
+func (l *landlockLayerAccess) StateFields() []string {
+	return []string{
+		"layer",
+		"accessFS",
+	}
+}
+
+func (l *landlockLayerAccess) beforeSave() {}
+
+// +checklocksignore
+func (l *landlockLayerAccess) StateSave(stateSinkObject state.Sink) {
+	l.beforeSave()
+	stateSinkObject.SaveUint8(0, &l.layer)
+	stateSinkObject.SaveUint64(1, &l.accessFS)
+}
+
+func (l *landlockLayerAccess) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (l *landlockLayerAccess) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint8(0, &l.layer)
+	stateSourceObject.LoadUint64(1, &l.accessFS)
+}
+
+func (d *LandlockDomain) StateTypeName() string {
+	return "pkg/sentry/vfs.LandlockDomain"
+}
+
+func (d *LandlockDomain) StateFields() []string {
+	return []string{
+		"refs",
+		"parent",
+		"handledAccessFS",
+		"rules",
+	}
+}
+
+func (d *LandlockDomain) beforeSave() {}
+
+// +checklocksignore
+func (d *LandlockDomain) StateSave(stateSinkObject state.Sink) {
+	d.beforeSave()
+	stateSinkObject.Save(0, &d.refs)
+	stateSinkObject.Save(1, &d.parent)
+	stateSinkObject.Save(2, &d.handledAccessFS)
+	stateSinkObject.Save(3, &d.rules)
+}
+
+func (d *LandlockDomain) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (d *LandlockDomain) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &d.refs)
+	stateSourceObject.Load(1, &d.parent)
+	stateSourceObject.Load(2, &d.handledAccessFS)
+	stateSourceObject.Load(3, &d.rules)
+}
+
+func (att *landlockAttachment) StateTypeName() string {
+	return "pkg/sentry/vfs.landlockAttachment"
+}
+
+func (att *landlockAttachment) StateFields() []string {
+	return []string{
+		"fs",
+		"dentry",
+		"slots",
+	}
+}
+
+func (att *landlockAttachment) beforeSave() {}
+
+// +checklocksignore
+func (att *landlockAttachment) StateSave(stateSinkObject state.Sink) {
+	att.beforeSave()
+	stateSinkObject.Save(0, &att.fs)
+	stateSinkObject.Save(1, &att.dentry)
+	stateSinkObject.Save(2, &att.slots)
+}
+
+func (att *landlockAttachment) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (att *landlockAttachment) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &att.fs)
+	stateSourceObject.Load(1, &att.dentry)
+	stateSourceObject.Load(2, &att.slots)
+}
+
+func (o *LandlockObject) StateTypeName() string {
+	return "pkg/sentry/vfs.LandlockObject"
+}
+
+func (o *LandlockObject) StateFields() []string {
+	return []string{
+		"refs",
+		"att",
+	}
+}
+
+func (o *LandlockObject) beforeSave() {}
+
+// +checklocksignore
+func (o *LandlockObject) StateSave(stateSinkObject state.Sink) {
+	o.beforeSave()
+	attValue := o.saveAtt()
+	_ = (*landlockAttachment)(attValue)
+	stateSinkObject.Save(0, &o.refs)
+	stateSinkObject.SaveValue(1, attValue)
+}
+
+func (o *LandlockObject) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (o *LandlockObject) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &o.refs)
+	stateSourceObject.LoadValueTo(1, (**landlockAttachment)(nil), o)
+}
+
+// +checklocksignore
+func (o *LandlockObject) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 1:
+		o.loadAtt(ctx, stateValue.(*landlockAttachment))
+	}
+}
+
+func (s *LandlockFileSlot) StateTypeName() string {
+	return "pkg/sentry/vfs.LandlockFileSlot"
+}
+
+func (s *LandlockFileSlot) StateFields() []string {
+	return []string{
+		"ptr",
+	}
+}
+
+func (s *LandlockFileSlot) beforeSave() {}
+
+// +checklocksignore
+func (s *LandlockFileSlot) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	ptrValue := s.savePtr()
+	_ = (*LandlockObject)(ptrValue)
+	stateSinkObject.SaveValue(0, ptrValue)
+}
+
+func (s *LandlockFileSlot) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *LandlockFileSlot) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadValueTo(0, (**LandlockObject)(nil), s)
+}
+
+// +checklocksignore
+func (s *LandlockFileSlot) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 0:
+		s.loadPtr(ctx, stateValue.(*LandlockObject))
+	}
+}
+
+func (m *LandlockKeyMap) StateTypeName() string {
+	return "pkg/sentry/vfs.LandlockKeyMap"
+}
+
+func (m *LandlockKeyMap) StateFields() []string {
+	return []string{
+		"objs",
+	}
+}
+
+func (m *LandlockKeyMap) beforeSave() {}
+
+// +checklocksignore
+func (m *LandlockKeyMap) StateSave(stateSinkObject state.Sink) {
+	m.beforeSave()
+	objsValue := m.saveObjs()
+	_ = ([]landlockKeyEntry)(objsValue)
+	stateSinkObject.SaveValue(0, objsValue)
+}
+
+func (m *LandlockKeyMap) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (m *LandlockKeyMap) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadValueTo(0, (*[]landlockKeyEntry)(nil), m)
+}
+
+// +checklocksignore
+func (m *LandlockKeyMap) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 0:
+		m.loadObjs(ctx, stateValue.([]landlockKeyEntry))
+	}
+}
+
+func (l *landlockKeyEntry) StateTypeName() string {
+	return "pkg/sentry/vfs.landlockKeyEntry"
+}
+
+func (l *landlockKeyEntry) StateFields() []string {
+	return []string{
+		"key",
+		"obj",
+	}
+}
+
+func (l *landlockKeyEntry) beforeSave() {}
+
+// +checklocksignore
+func (l *landlockKeyEntry) StateSave(stateSinkObject state.Sink) {
+	l.beforeSave()
+	stateSinkObject.Save(0, &l.key)
+	stateSinkObject.Save(1, &l.obj)
+}
+
+func (l *landlockKeyEntry) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (l *landlockKeyEntry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &l.key)
+	stateSourceObject.Load(1, &l.obj)
+}
+
+func (s *LandlockKeySlot) StateTypeName() string {
+	return "pkg/sentry/vfs.LandlockKeySlot"
+}
+
+func (s *LandlockKeySlot) StateFields() []string {
+	return []string{
+		"m",
+		"key",
+	}
+}
+
+func (s *LandlockKeySlot) beforeSave() {}
+
+// +checklocksignore
+func (s *LandlockKeySlot) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.Save(0, &s.m)
+	stateSinkObject.Save(1, &s.key)
+}
+
+func (s *LandlockKeySlot) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *LandlockKeySlot) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &s.m)
+	stateSourceObject.Load(1, &s.key)
+}
+
+func (r *LandlockRuleset) StateTypeName() string {
+	return "pkg/sentry/vfs.LandlockRuleset"
+}
+
+func (r *LandlockRuleset) StateFields() []string {
+	return []string{
+		"handledAccessFS",
+		"rules",
+	}
+}
+
+func (r *LandlockRuleset) beforeSave() {}
+
+// +checklocksignore
+func (r *LandlockRuleset) StateSave(stateSinkObject state.Sink) {
+	r.beforeSave()
+	stateSinkObject.SaveUint64(0, &r.handledAccessFS)
+	stateSinkObject.Save(1, &r.rules)
+}
+
+func (r *LandlockRuleset) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (r *LandlockRuleset) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint64(0, &r.handledAccessFS)
+	stateSourceObject.Load(1, &r.rules)
+}
+
+func (fd *LandlockRulesetFD) StateTypeName() string {
+	return "pkg/sentry/vfs.LandlockRulesetFD"
+}
+
+func (fd *LandlockRulesetFD) StateFields() []string {
+	return []string{
+		"vfsfd",
+		"FileDescriptionDefaultImpl",
+		"DentryMetadataFileDescriptionImpl",
+		"NoLockFD",
+		"ruleset",
+	}
+}
+
+func (fd *LandlockRulesetFD) beforeSave() {}
+
+// +checklocksignore
+func (fd *LandlockRulesetFD) StateSave(stateSinkObject state.Sink) {
+	fd.beforeSave()
+	stateSinkObject.Save(0, &fd.vfsfd)
+	stateSinkObject.Save(1, &fd.FileDescriptionDefaultImpl)
+	stateSinkObject.Save(2, &fd.DentryMetadataFileDescriptionImpl)
+	stateSinkObject.Save(3, &fd.NoLockFD)
+	stateSinkObject.Save(4, &fd.ruleset)
+}
+
+func (fd *LandlockRulesetFD) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (fd *LandlockRulesetFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &fd.vfsfd)
+	stateSourceObject.Load(1, &fd.FileDescriptionDefaultImpl)
+	stateSourceObject.Load(2, &fd.DentryMetadataFileDescriptionImpl)
+	stateSourceObject.Load(3, &fd.NoLockFD)
+	stateSourceObject.Load(4, &fd.ruleset)
 }
 
 func (fl *FileLocks) StateTypeName() string {
@@ -1304,6 +1620,8 @@ func (mnt *Mount) StateFields() []string {
 		"groupID",
 		"umounted",
 		"locked",
+		"internal",
+		"landlockUnnameable",
 		"lockedFlags",
 		"writers",
 	}
@@ -1332,8 +1650,10 @@ func (mnt *Mount) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveUint32(14, &mnt.groupID)
 	stateSinkObject.SaveBool(15, &mnt.umounted)
 	stateSinkObject.SaveBool(16, &mnt.locked)
-	stateSinkObject.Save(17, &mnt.lockedFlags)
-	stateSinkObject.Save(18, &mnt.writers)
+	stateSinkObject.SaveBool(17, &mnt.internal)
+	stateSinkObject.SaveBool(18, &mnt.landlockUnnameable)
+	stateSinkObject.Save(19, &mnt.lockedFlags)
+	stateSinkObject.Save(20, &mnt.writers)
 	stateSinkObject.SaveValue(5, keyValue)
 }
 
@@ -1355,8 +1675,10 @@ func (mnt *Mount) StateLoad(ctx context.Context, stateSourceObject state.Source)
 	stateSourceObject.LoadUint32(14, &mnt.groupID)
 	stateSourceObject.LoadBool(15, &mnt.umounted)
 	stateSourceObject.LoadBool(16, &mnt.locked)
-	stateSourceObject.Load(17, &mnt.lockedFlags)
-	stateSourceObject.Load(18, &mnt.writers)
+	stateSourceObject.LoadBool(17, &mnt.internal)
+	stateSourceObject.LoadBool(18, &mnt.landlockUnnameable)
+	stateSourceObject.Load(19, &mnt.lockedFlags)
+	stateSourceObject.Load(20, &mnt.writers)
 	stateSourceObject.LoadValueTo(5, (*VirtualDentry)(nil), mnt)
 	stateSourceObject.AfterLoadTo(mnt)
 }
@@ -1738,6 +2060,8 @@ func (m *MountOptions) StateFields() []string {
 		"ReadOnly",
 		"GetFilesystemOptions",
 		"Locked",
+		"Internal",
+		"LandlockUnnameable",
 		"lockReadOnly",
 	}
 }
@@ -1751,7 +2075,9 @@ func (m *MountOptions) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(1, &m.ReadOnly)
 	stateSinkObject.Save(2, &m.GetFilesystemOptions)
 	stateSinkObject.SaveBool(3, &m.Locked)
-	stateSinkObject.SaveBool(4, &m.lockReadOnly)
+	stateSinkObject.SaveBool(4, &m.Internal)
+	stateSinkObject.SaveBool(5, &m.LandlockUnnameable)
+	stateSinkObject.SaveBool(6, &m.lockReadOnly)
 }
 
 func (m *MountOptions) afterLoad(context.Context) {}
@@ -1762,7 +2088,9 @@ func (m *MountOptions) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.LoadBool(1, &m.ReadOnly)
 	stateSourceObject.Load(2, &m.GetFilesystemOptions)
 	stateSourceObject.LoadBool(3, &m.Locked)
-	stateSourceObject.LoadBool(4, &m.lockReadOnly)
+	stateSourceObject.LoadBool(4, &m.Internal)
+	stateSourceObject.LoadBool(5, &m.LandlockUnnameable)
+	stateSourceObject.LoadBool(6, &m.lockReadOnly)
 }
 
 func (o *OpenOptions) StateTypeName() string {
@@ -1913,6 +2241,7 @@ func (g *GetXattrOptions) StateFields() []string {
 	return []string{
 		"Name",
 		"Size",
+		"RawCapability",
 	}
 }
 
@@ -1923,6 +2252,7 @@ func (g *GetXattrOptions) StateSave(stateSinkObject state.Sink) {
 	g.beforeSave()
 	stateSinkObject.SaveString(0, &g.Name)
 	stateSinkObject.SaveUint64(1, &g.Size)
+	stateSinkObject.SaveBool(2, &g.RawCapability)
 }
 
 func (g *GetXattrOptions) afterLoad(context.Context) {}
@@ -1931,6 +2261,7 @@ func (g *GetXattrOptions) afterLoad(context.Context) {}
 func (g *GetXattrOptions) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadString(0, &g.Name)
 	stateSourceObject.LoadUint64(1, &g.Size)
+	stateSourceObject.LoadBool(2, &g.RawCapability)
 }
 
 func (s *SetXattrOptions) StateTypeName() string {
@@ -2499,6 +2830,16 @@ func init() {
 	state.RegisterNoHooks((*Watches)(nil))
 	state.RegisterNoHooks((*Watch)(nil))
 	state.RegisterNoHooks((*Event)(nil))
+	state.RegisterNoHooks((*landlockLayerAccess)(nil))
+	state.RegisterNoHooks((*LandlockDomain)(nil))
+	state.RegisterNoHooks((*landlockAttachment)(nil))
+	state.RegisterNoHooks((*LandlockObject)(nil))
+	state.RegisterNoHooks((*LandlockFileSlot)(nil))
+	state.RegisterNoHooks((*LandlockKeyMap)(nil))
+	state.RegisterNoHooks((*landlockKeyEntry)(nil))
+	state.RegisterNoHooks((*LandlockKeySlot)(nil))
+	state.RegisterNoHooks((*LandlockRuleset)(nil))
+	state.RegisterNoHooks((*LandlockRulesetFD)(nil))
 	state.RegisterNoHooks((*FileLocks)(nil))
 	state.RegisterNoHooks((*fileLocks)(nil))
 	state.RegisterNoHooks((*mountLockFlags)(nil))

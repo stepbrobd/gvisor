@@ -130,6 +130,7 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		growsDown:      opts.GrowsDown,
 		isStack:        opts.Stack,
 		eagerForkCopy:  opts.EagerForkCopy,
+		dontfork:       opts.DontFork,
 		sealed:         opts.Sealed,
 		mlockMode:      opts.MLockMode,
 		numaPolicy:     linux.MPOL_DEFAULT,
@@ -551,6 +552,7 @@ func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.Addr
 		vma1.numaPolicy != vma2.numaPolicy ||
 		vma1.numaNodemask != vma2.numaNodemask ||
 		vma1.dontfork != vma2.dontfork ||
+		vma1.dontdump != vma2.dontdump ||
 		vma1.eagerForkCopy != vma2.eagerForkCopy ||
 		vma1.sealed != vma2.sealed ||
 		vma1.id != vma2.id ||

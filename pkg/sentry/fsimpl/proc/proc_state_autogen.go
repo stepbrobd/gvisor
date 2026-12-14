@@ -901,6 +901,31 @@ func (i *fdInfoDirInode) StateLoad(ctx context.Context, stateSourceObject state.
 	stateSourceObject.Load(11, &i.InodeFSOwned)
 }
 
+func (i *fdInfoInode) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.fdInfoInode"
+}
+
+func (i *fdInfoInode) StateFields() []string {
+	return []string{
+		"taskOwnedInode",
+	}
+}
+
+func (i *fdInfoInode) beforeSave() {}
+
+// +checklocksignore
+func (i *fdInfoInode) StateSave(stateSinkObject state.Sink) {
+	i.beforeSave()
+	stateSinkObject.Save(0, &i.taskOwnedInode)
+}
+
+func (i *fdInfoInode) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (i *fdInfoInode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &i.taskOwnedInode)
+}
+
 func (d *fdInfoData) StateTypeName() string {
 	return "pkg/sentry/fsimpl/proc.fdInfoData"
 }
@@ -1524,6 +1549,7 @@ func (i *ioData) StateTypeName() string {
 func (i *ioData) StateFields() []string {
 	return []string{
 		"DynamicBytesFile",
+		"task",
 		"ioUsage",
 	}
 }
@@ -1534,7 +1560,8 @@ func (i *ioData) beforeSave() {}
 func (i *ioData) StateSave(stateSinkObject state.Sink) {
 	i.beforeSave()
 	stateSinkObject.Save(0, &i.DynamicBytesFile)
-	stateSinkObject.Save(1, &i.ioUsage)
+	stateSinkObject.Save(1, &i.task)
+	stateSinkObject.Save(2, &i.ioUsage)
 }
 
 func (i *ioData) afterLoad(context.Context) {}
@@ -1542,7 +1569,8 @@ func (i *ioData) afterLoad(context.Context) {}
 // +checklocksignore
 func (i *ioData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &i.DynamicBytesFile)
-	stateSourceObject.Load(1, &i.ioUsage)
+	stateSourceObject.Load(1, &i.task)
+	stateSourceObject.Load(2, &i.ioUsage)
 }
 
 func (o *oomScoreAdj) StateTypeName() string {
@@ -3135,7 +3163,6 @@ func (ipf *ipForwarding) StateFields() []string {
 		"DynamicBytesFile",
 		"stack",
 		"protocol",
-		"enabled",
 	}
 }
 
@@ -3147,7 +3174,6 @@ func (ipf *ipForwarding) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &ipf.DynamicBytesFile)
 	stateSinkObject.Save(1, &ipf.stack)
 	stateSinkObject.Save(2, &ipf.protocol)
-	stateSinkObject.SaveBool(3, &ipf.enabled)
 }
 
 func (ipf *ipForwarding) afterLoad(context.Context) {}
@@ -3157,7 +3183,6 @@ func (ipf *ipForwarding) StateLoad(ctx context.Context, stateSourceObject state.
 	stateSourceObject.Load(0, &ipf.DynamicBytesFile)
 	stateSourceObject.LoadWait(1, &ipf.stack)
 	stateSourceObject.Load(2, &ipf.protocol)
-	stateSourceObject.LoadBool(3, &ipf.enabled)
 }
 
 func (rl *routeLocalnetData) StateTypeName() string {
@@ -3329,6 +3354,7 @@ func init() {
 	state.RegisterNoHooks((*fdDirInode)(nil))
 	state.RegisterNoHooks((*fdSymlink)(nil))
 	state.RegisterNoHooks((*fdInfoDirInode)(nil))
+	state.RegisterNoHooks((*fdInfoInode)(nil))
 	state.RegisterNoHooks((*fdInfoData)(nil))
 	state.RegisterNoHooks((*auxvData)(nil))
 	state.RegisterNoHooks((*cmdlineData)(nil))
