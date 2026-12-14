@@ -17,6 +17,7 @@ package tcp
 import (
 	"fmt"
 	"io"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -97,8 +98,8 @@ type segment struct {
 
 func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *stack.PacketBuffer) (*segment, error) {
 	hdr := header.TCP(pkt.TransportHeader().Slice())
-	var srcAddr tcpip.Address
-	var dstAddr tcpip.Address
+	var srcAddr netip.Addr
+	var dstAddr netip.Addr
 	switch netProto := pkt.NetworkProtocolNumber; netProto {
 	case header.IPv4ProtocolNumber:
 		hdr := header.IPv4(pkt.NetworkHeader().Slice())
@@ -203,6 +204,12 @@ func (s *segment) updateDataMemSize() {
 // to be called to ensure memory accounting for receive/send buffer
 // queues is done properly.
 func (s *segment) setOwner(ep *Endpoint, qFlags queueFlags) {
+	// A segment can move from the queue of one endpoint to the queue of
+	// another endpoint (or back to the same queue). Release the memory
+	// charged to the previous owner.
+	if s.ep != nil {
+		s.updateOwnerMemUsed(-s.segMemSize())
+	}
 	s.ep = ep
 	s.qFlags = qFlags
 	s.updateOwnerMemUsed(s.segMemSize())
