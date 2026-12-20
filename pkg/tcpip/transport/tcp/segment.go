@@ -83,13 +83,11 @@ type segment struct {
 	// acked indicates if the segment has already been SACKed.
 	acked bool
 
-	// dataMemSize is the memory used by pkt when it was last measured. The
-	// value is used for memory accounting in the receive and send buffers
-	// instead of pkt.MemSize() because packet contents can be modified, so
-	// relying on the computed memory size to "free" reserved bytes could leak
-	// memory. merge moves data between two segments and measures both, which
-	// keeps the sum. updateDataMemSize measures pkt again and moves the
-	// owner's count with it.
+	// dataMemSize caches the estimate from pkt.MemSize() for receive and
+	// send buffer accounting. Packet contents can change, so measuring pkt
+	// again when releasing the charge could leave bytes charged to the
+	// owner. merge refreshes the estimates for both segments. Their sum
+	// can decrease if merge trims a prefix from the source packet.
 	dataMemSize int
 
 	// lost indicates if the segment is marked as lost by RACK.
@@ -190,8 +188,8 @@ func (s *segment) merge(oth *segment) {
 	oth.dataMemSize = oth.pkt.MemSize()
 }
 
-// updateDataMemSize measures the memory that pkt uses now, and moves the
-// owner's count by the change.
+// updateDataMemSize refreshes the cached pkt.MemSize() estimate and
+// adjusts the charge to the owning queue, if any, by the difference.
 func (s *segment) updateDataMemSize() {
 	delta := s.pkt.MemSize() - s.dataMemSize
 	s.dataMemSize += delta
@@ -257,8 +255,8 @@ func (s *segment) payloadSize() int {
 	return s.pkt.Data().Size()
 }
 
-// segMemSize is the amount of memory used to hold the segment data and
-// the associated metadata.
+// segMemSize is the segment's charge to the queue. It includes the size
+// of the segment struct and the cached pkt.MemSize() estimate.
 func (s *segment) segMemSize() int {
 	return segSize + s.dataMemSize
 }

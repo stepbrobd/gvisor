@@ -829,7 +829,6 @@ func (r *receiver) StateFields() []string {
 		"TCPReceiverState",
 		"ep",
 		"rcvWnd",
-		"rcvWUP",
 		"prevBufUsed",
 		"closed",
 		"pendingRcvdSegments",
@@ -852,18 +851,17 @@ func (r *receiver) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(0, &r.TCPReceiverState)
 	stateSinkObject.Save(1, &r.ep)
 	stateSinkObject.Save(2, &r.rcvWnd)
-	stateSinkObject.Save(3, &r.rcvWUP)
-	stateSinkObject.SaveInt(4, &r.prevBufUsed)
-	stateSinkObject.SaveBool(5, &r.closed)
-	stateSinkObject.Save(6, &r.pendingRcvdSegments)
-	stateSinkObject.Save(7, &r.lastRcvdAckTime)
-	stateSinkObject.SaveBool(8, &r.delayedACK)
-	stateSinkObject.SaveInt(9, &r.quickAcks)
-	stateSinkObject.SaveInt(10, &r.rcvMSS)
-	stateSinkObject.SaveInt(11, &r.lastSegSize)
-	stateSinkObject.SaveUint8(12, (*uint8)(&r.ackFlags))
-	stateSinkObject.SaveBool(13, &r.pingpong)
-	stateSinkObject.Save(14, &r.responseDeadline)
+	stateSinkObject.SaveInt(3, &r.prevBufUsed)
+	stateSinkObject.SaveBool(4, &r.closed)
+	stateSinkObject.Save(5, &r.pendingRcvdSegments)
+	stateSinkObject.Save(6, &r.lastRcvdAckTime)
+	stateSinkObject.SaveBool(7, &r.delayedACK)
+	stateSinkObject.SaveInt(8, &r.quickAcks)
+	stateSinkObject.SaveInt(9, &r.rcvMSS)
+	stateSinkObject.SaveInt(10, &r.lastSegSize)
+	stateSinkObject.SaveUint8(11, (*uint8)(&r.ackFlags))
+	stateSinkObject.SaveBool(12, &r.pingpong)
+	stateSinkObject.Save(13, &r.responseDeadline)
 }
 
 func (r *receiver) afterLoad(context.Context) {}
@@ -873,18 +871,17 @@ func (r *receiver) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.Load(0, &r.TCPReceiverState)
 	stateSourceObject.Load(1, &r.ep)
 	stateSourceObject.Load(2, &r.rcvWnd)
-	stateSourceObject.Load(3, &r.rcvWUP)
-	stateSourceObject.LoadInt(4, &r.prevBufUsed)
-	stateSourceObject.LoadBool(5, &r.closed)
-	stateSourceObject.Load(6, &r.pendingRcvdSegments)
-	stateSourceObject.Load(7, &r.lastRcvdAckTime)
-	stateSourceObject.LoadBool(8, &r.delayedACK)
-	stateSourceObject.LoadInt(9, &r.quickAcks)
-	stateSourceObject.LoadInt(10, &r.rcvMSS)
-	stateSourceObject.LoadInt(11, &r.lastSegSize)
-	stateSourceObject.LoadUint8(12, (*uint8)(&r.ackFlags))
-	stateSourceObject.LoadBool(13, &r.pingpong)
-	stateSourceObject.Load(14, &r.responseDeadline)
+	stateSourceObject.LoadInt(3, &r.prevBufUsed)
+	stateSourceObject.LoadBool(4, &r.closed)
+	stateSourceObject.Load(5, &r.pendingRcvdSegments)
+	stateSourceObject.Load(6, &r.lastRcvdAckTime)
+	stateSourceObject.LoadBool(7, &r.delayedACK)
+	stateSourceObject.LoadInt(8, &r.quickAcks)
+	stateSourceObject.LoadInt(9, &r.rcvMSS)
+	stateSourceObject.LoadInt(10, &r.lastSegSize)
+	stateSourceObject.LoadUint8(11, (*uint8)(&r.ackFlags))
+	stateSourceObject.LoadBool(12, &r.pingpong)
+	stateSourceObject.Load(13, &r.responseDeadline)
 }
 
 func (r *renoState) StateTypeName() string {
@@ -1612,6 +1609,7 @@ func (r *RcvBufAutoTuneParams) StateFields() []string {
 		"RTTMeasureSeqNumber",
 		"RTTMeasureTime",
 		"Disabled",
+		"UserDisabled",
 	}
 }
 
@@ -1629,6 +1627,7 @@ func (r *RcvBufAutoTuneParams) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(6, &r.RTTMeasureSeqNumber)
 	stateSinkObject.Save(7, &r.RTTMeasureTime)
 	stateSinkObject.SaveBool(8, &r.Disabled)
+	stateSinkObject.SaveBool(9, &r.UserDisabled)
 }
 
 func (r *RcvBufAutoTuneParams) afterLoad(context.Context) {}
@@ -1644,6 +1643,7 @@ func (r *RcvBufAutoTuneParams) StateLoad(ctx context.Context, stateSourceObject 
 	stateSourceObject.Load(6, &r.RTTMeasureSeqNumber)
 	stateSourceObject.Load(7, &r.RTTMeasureTime)
 	stateSourceObject.LoadBool(8, &r.Disabled)
+	stateSourceObject.LoadBool(9, &r.UserDisabled)
 }
 
 func (t *TCPRcvBufState) StateTypeName() string {

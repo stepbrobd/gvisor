@@ -534,12 +534,12 @@ type Endpoint struct {
 	// sndQueueInfo contains the implementation of the endpoint's send queue.
 	sndQueueInfo sndQueueInfo
 
-	// sndMemUsed tracks the total amount of memory in use by the segments of
-	// data held in the write list, counted as rcvMemUsed counts received
-	// segments (segMemSize): the segment, its packet buffer and the bytes of
-	// its data. The send buffer size limits it. This is distinct from
-	// SndBufUsed, which is the number of payload bytes held in the send
-	// buffer.
+	// sndMemUsed tracks the charge for segments in the write list. Like
+	// rcvMemUsed, it charges segMemSize per segment, including the segment
+	// and packet buffer structs and the measured buffer length. SndBufUsed
+	// counts only payload bytes. A write can use all remaining credit for
+	// payload before overhead is charged, so both the charge and the memory
+	// retained can exceed the send buffer size.
 	sndMemUsed atomicbitops.Int32
 
 	// cc stores the name of the Congestion Control algorithm to use for
@@ -556,17 +556,17 @@ type Endpoint struct {
 	// without hearing a response, the connection is closed.
 	keepalive keepalive
 
-	// userTimeout if non-zero specifies a user specified timeout for
-	// a connection w/ pending data to send. A connection that has pending
-	// unacked data will be forcibily aborted if the timeout is reached
-	// without any data being acked.
+	// userTimeout, when nonzero, limits how long TCP waits for data to be
+	// acknowledged or for the peer's receive window to reopen while data is
+	// queued. It also applies to unanswered keepalive probes.
+	//
+	// +checklocks:mu
 	userTimeout time.Duration
 
-	// deferAccept if non-zero specifies a user specified time during
-	// which the final ACK of a handshake will be dropped provided the
-	// ACK is a bare ACK and carries no data. If the timeout is crossed then
-	// the bare ACK is accepted and the connection is delivered to the
-	// listener.
+	// deferAccept is the interval from the start of a passive handshake
+	// during which a final ACK without data cannot complete the handshake.
+	//
+	// +checklocks:mu
 	deferAccept time.Duration
 
 	// acceptMu protects accepQueue
@@ -611,9 +611,9 @@ type Endpoint struct {
 
 	stats Stats
 
-	// tcpLingerTimeout is the maximum amount of a time a socket
-	// a socket stays in TIME_WAIT state before being marked
-	// closed.
+	// tcpLingerTimeout limits how long a closed socket stays in FIN-WAIT-2.
+	//
+	// +checklocks:mu
 	tcpLingerTimeout time.Duration
 
 	// closed indicates that the user has called closed on the
@@ -639,10 +639,14 @@ type Endpoint struct {
 	// is yet to send a FIN but on our end the socket is fully closed i.e. endpoint.Close()
 	// has been called on the socket. This timer is not started for sockets that
 	// are waiting for a peer FIN but are not closed.
+	//
+	// +checklocks:mu
 	finWait2Timer tcpip.Timer `state:"nosave"`
 
 	// timeWaitTimer is used to reap a socket once a socket has been in TIME-WAIT state
 	// for tcp.DefaultTCPTimeWaitTimeout seconds.
+	//
+	// +checklocks:mu
 	timeWaitTimer tcpip.Timer `state:"nosave"`
 
 	// listenCtx is used by listening endpoints to store state used while listening for
@@ -1322,17 +1326,20 @@ func wndFromSpace(space int) int {
 // initialReceiveWindow returns the initial receive window to advertise in the
 // SYN/SYN-ACK.
 func (e *Endpoint) initialReceiveWindow() int {
-	rcvWnd := wndFromSpace(e.receiveBufferAvailable())
+	return e.initialReceiveWindowFor(e.route, e.receiveBufferAvailable(), e.rcvWndScaleForHandshake())
+}
+
+func (e *Endpoint) initialReceiveWindowFor(route *stack.Route, rcvBufAvail, rcvWndScale int) int {
+	rcvWnd := wndFromSpace(rcvBufAvail)
 	if rcvWnd > math.MaxUint16 {
 		rcvWnd = math.MaxUint16
 	}
 
 	// Use the user supplied MSS, if available.
-	routeWnd := InitialCwnd * int(calculateAdvertisedMSS(e.userMSS, e.route)) * 2
+	routeWnd := InitialCwnd * int(calculateAdvertisedMSS(e.userMSS, route)) * 2
 	if rcvWnd > routeWnd {
 		rcvWnd = routeWnd
 	}
-	rcvWndScale := e.rcvWndScaleForHandshake()
 
 	// Round-down the rcvWnd to a multiple of wndScale. This ensures that the
 	// window offered in SYN won't be reduced due to the loss of precision if
@@ -1346,6 +1353,24 @@ func (e *Endpoint) initialReceiveWindow() int {
 	}
 
 	return rcvWnd
+}
+
+// childReceiveBufferSettings returns the receive buffer size and explicit
+// SO_RCVBUF lock state to inherit on newly accepted connections.
+func (e *Endpoint) childReceiveBufferSettings() (rcvBufSize int64, rcvBufLocked bool) {
+	e.rcvQueueMu.Lock()
+	rcvBufSize = e.ops.GetReceiveBufferSize()
+	rcvBufLocked = e.RcvAutoParams.UserDisabled
+	e.rcvQueueMu.Unlock()
+	return rcvBufSize, rcvBufLocked
+}
+
+// synCookieReceiveWindow computes the initial receive window to advertise in a
+// SYN-cookie SYN-ACK. SYN cookies do not negotiate window scaling (WS=-1), so
+// the window is computed unscaled (scale 0) from the listener's current
+// receive buffer size and route MSS to match the child created on the ACK.
+func (e *Endpoint) synCookieReceiveWindow(route *stack.Route) seqnum.Size {
+	return seqnum.Size(e.initialReceiveWindowFor(route, int(e.ops.GetReceiveBufferSize()), 0 /* rcvWndScale */))
 }
 
 // ModerateRecvBuf adjusts the receive buffer and the advertised window
@@ -1672,10 +1697,10 @@ func (e *Endpoint) readFromPayloader(p tcpip.Payloader, opts tcpip.WriteOptions,
 	if l := p.Len(); l < avail {
 		avail = l
 	}
-	// Read the data in pieces of a power of two, largest first, so that each
-	// piece fills its pooled chunk. Only the last piece, shorter than the
-	// smallest chunk, leaves room unused. sndMemUsed counts the bytes of the
-	// data, so the chunks then hold little more than what it counts.
+	// Prefer power-of-two reads to fill pooled chunks. The last piece of
+	// each write may be smaller than the smallest chunk. Merging small
+	// writes retains each chunk's spare capacity, which sndMemUsed does
+	// not count.
 	for avail > 0 {
 		n := avail
 		if n > buffer.MaxChunkSize {
@@ -1936,25 +1961,33 @@ func (e *Endpoint) getSendBufferSize() int {
 //
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
-func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz, oldSz int64) (newSz int64, postSet func()) {
+func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz int64, set func(int64)) {
 	e.LockUser()
+	defer e.UnlockUser()
 
 	sendNonZeroWindowUpdate := false
 	e.rcvQueueMu.Lock()
 
-	// Make sure the receive buffer size allows us to send a
-	// non-zero window size.
+	// Make sure the receive buffer size allows us to send a non-zero
+	// window size, even while a segment is queued and charged to it.
 	scale := uint8(0)
 	if e.rcv != nil {
 		scale = e.rcv.RcvWndScale
 	}
-	if rcvBufSz>>scale == 0 {
-		rcvBufSz = 1 << scale
+	if minSz := int64(2) << (scale + rcvAdvWndScale); rcvBufSz < minSz {
+		rcvBufSz = minSz
 	}
 
+	oldSz := e.ops.GetReceiveBufferSize()
 	availBefore := wndFromSpace(e.receiveBufferAvailableLocked(int(oldSz)))
 	availAfter := wndFromSpace(e.receiveBufferAvailableLocked(int(rcvBufSz)))
 	e.RcvAutoParams.Disabled = true
+	e.RcvAutoParams.UserDisabled = true
+	// Commit the new receive buffer size once under e.mu and e.rcvQueueMu
+	// together with UserDisabled so concurrent handshake processing on a
+	// listening endpoint cannot observe a torn (size, lock) pair or have a
+	// later store revert an intervening resize.
+	set(rcvBufSz)
 
 	// Immediately send an ACK to uncork the sender silly window
 	// syndrome prevetion, when our available space grows above aMSS
@@ -1965,16 +1998,9 @@ func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz, oldSz int64) (newSz int64, p
 
 	e.rcvQueueMu.Unlock()
 
-	postSet = func() {
-		e.LockUser()
-		defer e.UnlockUser()
-		if e.EndpointState().connected() && sendNonZeroWindowUpdate {
-			e.rcv.nonZeroWindow()
-		}
-
+	if e.EndpointState().connected() && sendNonZeroWindowUpdate {
+		e.rcv.nonZeroWindow()
 	}
-	e.UnlockUser()
-	return rcvBufSz, postSet
 }
 
 // OnSetSendBufferSize implements tcpip.SocketOptionsHandler.OnSetSendBufferSize.
@@ -3199,9 +3225,9 @@ func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketB
 	}
 }
 
-// updateSndBufferUsage is called by when room opens up in the send buffer. The
-// number of newly available bytes is v, and the send queue held memUsedBefore
-// bytes of memory (sendMemUsed) before it.
+// updateSndBufferUsage is called when v payload bytes are released from
+// the send buffer. memUsedBefore is the send queue charge before the
+// release. The change in charge may differ from v.
 //
 // +checklocks:e.mu
 func (e *Endpoint) updateSndBufferUsage(v, memUsedBefore int) {
@@ -3320,8 +3346,8 @@ func (e *Endpoint) updateReceiveMemUsed(delta int) {
 	e.rcvMemUsed.Add(int64(delta))
 }
 
-// sendMemUsed returns the total memory in use by the segments of data held in
-// the write list.
+// sendMemUsed returns the send queue charge. The credit available for a
+// write is the send buffer size minus this charge, if positive.
 func (e *Endpoint) sendMemUsed() int {
 	return int(e.sndMemUsed.Load())
 }
@@ -3337,7 +3363,7 @@ func (e *Endpoint) maxReceiveBufferSize() int {
 	var rs tcpip.TCPReceiveBufferSizeRangeOption
 	if err := e.stack.TransportProtocolOption(ProtocolNumber, &rs); err != nil {
 		// As a fallback return the hardcoded max buffer size.
-		return MaxBufferSize
+		return MaxReceiveBufferSize
 	}
 	return rs.Max
 }
@@ -3359,9 +3385,8 @@ func (e *Endpoint) updateConnDirectionState(state connDirectionState) {
 // receiveBuffer otherwise we use the max permissible receive buffer size to
 // compute the scale.
 func (e *Endpoint) rcvWndScaleForHandshake() int {
-	bufSizeForScale := e.ops.GetReceiveBufferSize()
-
 	e.rcvQueueMu.Lock()
+	bufSizeForScale := e.ops.GetReceiveBufferSize()
 	autoTuningDisabled := e.RcvAutoParams.Disabled
 	e.rcvQueueMu.Unlock()
 	if autoTuningDisabled {

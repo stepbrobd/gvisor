@@ -350,9 +350,16 @@ type RcvBufAutoTuneParams struct {
 	// measurement period began.
 	RTTMeasureTime tcpip.MonotonicTime
 
-	// Disabled is true if an explicit receive buffer is set for the
-	// endpoint.
+	// Disabled is true if receive buffer auto-tuning is disabled for the
+	// endpoint (either via SO_RCVBUF or the stack-wide
+	// TCPModerateReceiveBufferOption at creation time).
 	Disabled bool
+
+	// UserDisabled is true if receive buffer auto-tuning was explicitly
+	// disabled via SO_RCVBUF on this endpoint (or inherited from a listener
+	// with explicit SO_RCVBUF), as opposed to the stack-wide option being off
+	// when the endpoint was created.
+	UserDisabled bool
 }
 
 // TCPRcvBufState contains information about the state of an endpoint's receive
@@ -384,8 +391,10 @@ type TCPSndBufState struct {
 	// SndBufUsed is the number of bytes held in the socket send buffer.
 	SndBufUsed int
 
-	// SndMemUsed is the memory in use by the segments in the socket send
-	// buffer, including their overhead.
+	// SndMemUsed is the send queue charge used to admit writes. It counts
+	// segment and packet buffer structs and measured buffer lengths. The
+	// charge can exceed SndBufSize and excludes spare capacity retained
+	// when small writes merge.
 	SndMemUsed int
 
 	// SndClosed indicates that the endpoint has been closed for sends.
