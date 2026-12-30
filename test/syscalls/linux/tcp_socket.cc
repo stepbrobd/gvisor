@@ -541,6 +541,65 @@ TEST_P(TcpSocketTest, BlockingLargeSend) {
   EXPECT_EQ(read_bytes, size);
 }
 
+// Test that concurrent blocking sendmsg calls on one socket each send all of
+// their bytes in order.
+TEST_P(TcpSocketTest, ConcurrentBlockingSendMsg) {
+  // Hostinet returns partial sends directly without netstack's retry loop.
+  SKIP_IF(IsRunningWithHostinet());
+  constexpr int kSndBuf = 32 << 10;
+  constexpr size_t kSize = 256 << 10;
+  const timeval timeout = {.tv_sec = kTimeoutMillis / 1000, .tv_usec = 0};
+  ASSERT_THAT(setsockopt(connected_.get(), SOL_SOCKET, SO_SNDBUF, &kSndBuf,
+                         sizeof(kSndBuf)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(connected_.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                         sizeof(timeout)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(accepted_.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)),
+              SyscallSucceeds());
+
+  // A save can interrupt a blocking sendmsg after a partial write.
+  const DisableSave disable_save;
+  std::array<std::vector<uint8_t>, 2> payloads;
+  for (size_t writer = 0; writer < payloads.size(); ++writer) {
+    auto& data = payloads[writer];
+    data.resize(kSize);
+    RandomizeBuffer(reinterpret_cast<char*>(data.data()), data.size());
+    for (uint8_t& b : data) {
+      b = (writer << 7) | (b & 0x7f);
+    }
+  }
+  auto send_data = [&](size_t writer) {
+    auto& data = payloads[writer];
+    constexpr size_t kSplit = kSize / 3;
+    iovec iov[] = {{data.data(), kSplit},
+                   {data.data() + kSplit, kSize - kSplit}};
+    msghdr msg = {};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = std::size(iov);
+    ASSERT_THAT(RetryEINTR(sendmsg)(connected_.get(), &msg, 0),
+                SyscallSucceedsWithValue(kSize));
+  };
+  ScopedThread first([&] { send_data(0); });
+  ScopedThread second([&] { send_data(1); });
+  std::vector<uint8_t> data(2 * kSize);
+  ASSERT_THAT(
+      RetryEINTR(recv)(accepted_.get(), data.data(), data.size(), MSG_WAITALL),
+      SyscallSucceedsWithValue(data.size()));
+
+  // The two writes may interleave. Each writer's bytes must stay in order.
+  std::array<size_t, 2> count = {};
+  for (uint8_t b : data) {
+    const int writer = b >> 7;
+    ASSERT_LT(count[writer], kSize);
+    ASSERT_EQ(b, payloads[writer][count[writer]]) << "writer " << writer;
+    ++count[writer];
+  }
+  EXPECT_EQ(count[0], kSize);
+  EXPECT_EQ(count[1], kSize);
+}
+
 #ifdef __linux__
 // Test that send and recv work on a buffer split across more than UIO_MAXIOV
 // mappings.
