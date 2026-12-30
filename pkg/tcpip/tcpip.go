@@ -740,7 +740,8 @@ const (
 	ReceiveQueueSizeOption
 
 	// SendQueueSizeOption is used in GetSockOptInt to specify that the
-	// number of unread bytes in the output buffer should be returned.
+	// number of bytes in the output buffer that the peer has not read or, for
+	// TCP, acknowledged should be returned.
 	SendQueueSizeOption
 
 	// IPv4TTLOption is used by SetSockOptInt/GetSockOptInt to control the default

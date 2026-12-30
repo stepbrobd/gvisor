@@ -444,6 +444,8 @@ func (r *receiver) handleFINAcked(s *segment) {
 		case StateClosing:
 			r.ep.setEndpointState(StateTimeWait)
 		case StateLastAck:
+			// Closing skips the sender's normal ACK processing.
+			r.ep.snd.SndUna = s.ackNumber
 			r.ep.transitionToStateCloseLocked()
 		}
 	}
