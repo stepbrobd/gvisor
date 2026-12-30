@@ -388,7 +388,8 @@ type TCPSndBufState struct {
 	// SndBufSize is the size of the socket send buffer.
 	SndBufSize int
 
-	// SndBufUsed is the number of bytes held in the socket send buffer.
+	// SndBufUsed counts queued payload bytes. It excludes segment overhead
+	// and the sequence number occupied by a FIN.
 	SndBufUsed int
 
 	// SndClosed indicates that the endpoint has been closed for sends.

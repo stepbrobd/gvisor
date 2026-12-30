@@ -183,9 +183,7 @@ func (s *segment) merge(oth *segment) {
 	oth.dataMemSize = oth.pkt.MemSize()
 }
 
-// setOwner sets the owning endpoint for this segment. Its required
-// to be called to ensure memory accounting for receive/send buffer
-// queues is done properly.
+// setOwner sets the owning endpoint and transfers the receive memory charge.
 func (s *segment) setOwner(ep *Endpoint, qFlags queueFlags) {
 	// A segment can move from the queue of one endpoint to the queue of
 	// another endpoint (or back to the same queue). Release the memory
@@ -197,7 +195,7 @@ func (s *segment) setOwner(ep *Endpoint, qFlags queueFlags) {
 	case recvQ:
 		ep.updateReceiveMemUsed(s.segMemSize())
 	case sendQ:
-		// no memory account for sendQ yet.
+		// Send buffer charges follow write list membership.
 	default:
 		panic(fmt.Sprintf("unexpected queue flag %b", qFlags))
 	}
@@ -212,7 +210,7 @@ func (s *segment) DecRef() {
 			case recvQ:
 				s.ep.updateReceiveMemUsed(-s.segMemSize())
 			case sendQ:
-				// no memory accounting for sendQ yet.
+				// The write list releases the send buffer charge on removal.
 			default:
 				panic(fmt.Sprintf("unexpected queue flag %b set for segment", s.qFlags))
 			}

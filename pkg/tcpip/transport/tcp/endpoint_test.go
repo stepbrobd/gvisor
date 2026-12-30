@@ -30,8 +30,7 @@ func TestSendBufferStateSnapshot(t *testing.T) {
 	// Neither the initial nor updated endpoint state contains this value.
 	snapshot.AutoTuneSndBufDisabled.Store(2)
 
-	// The socket option callback does not take sndQueueMu. Join only after
-	// both accesses so that the wait group cannot serialize them.
+	// The snapshot may run before or after the socket option callback.
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		_ = ep.OnSetSendBufferSize(4096)

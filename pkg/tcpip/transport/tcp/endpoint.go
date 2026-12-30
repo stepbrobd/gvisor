@@ -292,16 +292,24 @@ type sndQueueInfo struct {
 	TCPSndBufState
 
 	// segments counts data segments on the write list, including splits.
+	// Restore rebuilds this count while updating the segment IDs.
 	// +checklocks:sndQueueMu
-	segments int
+	segments int `state:"nosave"`
+
+	// writes distinguishes a concurrent write from a split while a
+	// payloader is read, even if an ACK offsets the new payload.
+	// +checklocks:sndQueueMu
+	writes uint64 `state:"nosave"`
 }
+
+const sendSegmentOverhead = segSize + stack.PacketBufferStructSize
 
 // used includes the fixed cost of each data segment and its packet buffer.
 // SndBufUsed counts only payload bytes.
 //
 // +checklocks:sq.sndQueueMu
 func (sq *sndQueueInfo) used() int {
-	return sq.SndBufUsed + sq.segments*(segSize+stack.PacketBufferStructSize)
+	return sq.SndBufUsed + sq.segments*sendSegmentOverhead
 }
 
 // CloneState clones sq into other. The caller must exclusively own other.
@@ -1640,41 +1648,38 @@ func (e *Endpoint) checkReadLocked() tcpip.Error {
 	return nil
 }
 
-// isEndpointWritableLocked checks if a given endpoint is writable
-// and also returns the number of bytes that can be written at this
-// moment. If the endpoint is not writable then it returns an error
-// indicating the reason why it's not writable.
+// checkWriteLocked checks whether the endpoint can accept a write with
+// the given send buffer allowance.
+//
 // +checklocks:e.mu
 // +checklocks:e.sndQueueInfo.sndQueueMu
-func (e *Endpoint) isEndpointWritableLocked(used int) (int, tcpip.Error) {
+func (e *Endpoint) checkWriteLocked(avail int) tcpip.Error {
 	// The endpoint cannot be written to if it's not connected.
 	switch s := e.EndpointState(); {
 	case s == StateError:
 		if err := e.hardErrorLocked(); err != nil {
-			return 0, err
+			return err
 		}
-		return 0, &tcpip.ErrClosedForSend{}
+		return &tcpip.ErrClosedForSend{}
 	case !s.connecting() && !s.connected():
-		return 0, &tcpip.ErrClosedForSend{}
+		return &tcpip.ErrClosedForSend{}
 	case s.connecting():
 		// As per RFC793, page 56, a send request arriving when in connecting
 		// state, can be queued to be completed after the state becomes
 		// connected. Return an error code for the caller of endpoint Write to
 		// try again, until the connection handshake is complete.
-		return 0, &tcpip.ErrWouldBlock{}
+		return &tcpip.ErrWouldBlock{}
 	}
 
 	// Check if the connection has already been closed for sends.
 	if e.sndQueueInfo.SndClosed {
-		return 0, &tcpip.ErrClosedForSend{}
+		return &tcpip.ErrClosedForSend{}
 	}
 
-	sndBufSize := e.getSendBufferSize()
-	avail := sndBufSize - used
 	if avail <= 0 {
-		return 0, &tcpip.ErrWouldBlock{}
+		return &tcpip.ErrWouldBlock{}
 	}
-	return avail, nil
+	return nil
 }
 
 // readFromPayloader reads a slice from the Payloader.
@@ -1725,10 +1730,10 @@ func (e *Endpoint) queueSegment(p tcpip.Payloader, opts tcpip.WriteOptions) (*se
 	e.sndQueueInfo.sndQueueMu.Lock()
 	defer e.sndQueueInfo.sndQueueMu.Unlock()
 
-	payload := e.sndQueueInfo.SndBufUsed
-	used := e.sndQueueInfo.used()
-	avail, err := e.isEndpointWritableLocked(used)
-	if err != nil {
+	writes := e.sndQueueInfo.writes
+	limit := e.getSendBufferSize()
+	avail := limit - e.sndQueueInfo.used()
+	if err := e.checkWriteLocked(avail); err != nil {
 		e.stats.WriteErrors.WriteClosed.Increment()
 		return nil, 0, err
 	}
@@ -1744,15 +1749,13 @@ func (e *Endpoint) queueSegment(p tcpip.Payloader, opts tcpip.WriteOptions) (*se
 	}
 
 	if !opts.Atomic {
-		// Recheck the endpoint state and account for concurrent writes.
-		// Splitting existing segments while copying can increase overhead
-		// without adding payload. Do not discard bytes already read from
-		// the payloader in that case.
-		if e.sndQueueInfo.SndBufUsed > payload {
-			used = e.sndQueueInfo.used()
+		// Splitting queued data can increase its overhead. Honor the
+		// original allowance unless another writer used it or the
+		// send buffer shrank while we copied.
+		if size := e.getSendBufferSize(); size < limit || e.sndQueueInfo.writes != writes {
+			avail = size - e.sndQueueInfo.used()
 		}
-		avail, err := e.isEndpointWritableLocked(used)
-		if err != nil {
+		if err := e.checkWriteLocked(avail); err != nil {
 			e.stats.WriteErrors.WriteClosed.Increment()
 			buf.Release()
 			return nil, 0, err
@@ -1770,6 +1773,7 @@ func (e *Endpoint) queueSegment(p tcpip.Payloader, opts tcpip.WriteOptions) (*se
 	s := newOutgoingSegment(e.TransportEndpointInfo.ID, e.stack.Clock(), buf, e.ops.GetMark())
 	e.sndQueueInfo.SndBufUsed += size
 	e.sndQueueInfo.segments++
+	e.sndQueueInfo.writes++
 	e.snd.writeList.PushBack(s)
 
 	return s, size, nil
@@ -2007,10 +2011,11 @@ func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz int64, set func(int64)) {
 
 // OnSetSendBufferSize implements tcpip.SocketOptionsHandler.OnSetSendBufferSize.
 func (e *Endpoint) OnSetSendBufferSize(sz int64) int64 {
-	// Only this atomic flag is accessed without sndQueueMu; checklocks
-	// cannot express that leaf exception to the enclosing state guard.
-	disabled := &e.sndQueueInfo.TCPSndBufState.AutoTuneSndBufDisabled // +checklocksignore
-	disabled.Store(1)
+	// Complete any pending autotune update before SocketOptions stores
+	// the explicit size. All subsequent autotune updates are disabled.
+	e.sndQueueInfo.sndQueueMu.Lock()
+	e.sndQueueInfo.AutoTuneSndBufDisabled.Store(1)
+	e.sndQueueInfo.sndQueueMu.Unlock()
 	return sz
 }
 
@@ -2022,10 +2027,9 @@ func (e *Endpoint) WakeupWriters() {
 	e.LockUser()
 	defer e.UnlockUser()
 
-	sendBufferSize := e.getSendBufferSize()
 	e.sndQueueInfo.sndQueueMu.Lock()
-	used := e.sndQueueInfo.used()
-	notify := (sendBufferSize - used) >= used>>1
+	// Even a small increase may be the only event unblocking a writer.
+	notify := e.sndQueueInfo.used() < e.getSendBufferSize()
 	e.sndQueueInfo.sndQueueMu.Unlock()
 
 	if notify {
@@ -2698,12 +2702,20 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	// connection setting here.
 	if !handshake {
 		e.segmentQueue.mu.Lock()
-		for _, l := range []segmentList{e.segmentQueue.list, e.snd.writeList.writeList} {
-			for s := l.Front(); s != nil; s = s.Next() {
-				s.id = e.TransportEndpointInfo.ID
-			}
+		for s := e.segmentQueue.list.Front(); s != nil; s = s.Next() {
+			s.id = e.TransportEndpointInfo.ID
 		}
 		e.segmentQueue.mu.Unlock()
+		segments := 0
+		for s := e.snd.writeList.Front(); s != nil; s = s.Next() {
+			s.id = e.TransportEndpointInfo.ID
+			if s.payloadSize() != 0 {
+				segments++
+			}
+		}
+		e.sndQueueInfo.sndQueueMu.Lock()
+		e.sndQueueInfo.segments = segments
+		e.sndQueueInfo.sndQueueMu.Unlock()
 		// If the new route supports GSO, the GSO MSS starts at the saved
 		// maximum payload size, and updateMaxPayloadSize makes it smaller
 		// if the new route needs it. The SACK scoreboard uses the final
@@ -2716,7 +2728,12 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		e.setEndpointState(StateEstablished)
 		// Set the new auto tuned send buffer size after entering
 		// established state.
-		e.ops.SetSendBufferSize(e.computeTCPSendBufferSize(), false /* notify */)
+		e.sndQueueInfo.sndQueueMu.Lock()
+		size := e.ops.GetSendBufferSize()
+		if tuned := e.computeTCPSendBufferSize(size); tuned != size {
+			e.ops.SetSendBufferSize(tuned, false /* notify */)
+		}
+		e.sndQueueInfo.sndQueueMu.Unlock()
 		return &tcpip.ErrConnectStarted{}
 	}
 
@@ -3233,25 +3250,28 @@ func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketB
 //
 // +checklocks:e.mu
 func (e *Endpoint) updateSndBufferUsage(payload, segments int) {
-	sendBufferSize := e.getSendBufferSize()
 	e.sndQueueInfo.sndQueueMu.Lock()
-	notify := e.sndQueueInfo.used() >= sendBufferSize>>1
+	sendBufferSize := e.ops.GetSendBufferSize()
+	before := e.sndQueueInfo.used()
 	e.sndQueueInfo.SndBufUsed -= payload
 	e.sndQueueInfo.segments -= segments
+	if before < int(sendBufferSize)>>1 {
+		e.sndQueueInfo.sndQueueMu.Unlock()
+		return
+	}
 
-	// Get the new send buffer size with auto tuning, but do not set it
-	// unless we decide to notify the writers.
-	newSndBufSz := e.computeTCPSendBufferSize()
-
-	// We only notify when there is half the sendBufferSize available after
-	// a full buffer event occurs. This ensures that we don't wake up
-	// writers to queue just 1-2 segments and go back to sleep.
-	notify = notify && e.sndQueueInfo.used() < int(newSndBufSz)>>1
+	// Apply the tuned size only when at least half the space is free.
+	after := e.sndQueueInfo.used()
+	newSndBufSz := e.computeTCPSendBufferSize(sendBufferSize)
+	belowHalf := after < int(newSndBufSz)>>1
+	if belowHalf && newSndBufSz != sendBufferSize {
+		e.ops.SetSendBufferSize(newSndBufSz, false /* notify */)
+	}
 	e.sndQueueInfo.sndQueueMu.Unlock()
 
-	if notify {
-		// Set the new send buffer size calculated from auto tuning.
-		e.ops.SetSendBufferSize(newSndBufSz, false /* notify */)
+	// An ACK or merge that makes a full buffer writable may be the
+	// last event before the peer stops accepting data.
+	if belowHalf || (before >= int(sendBufferSize) && after < int(sendBufferSize)) {
 		e.waiterQueue.Notify(waiter.WritableEvents)
 	}
 }
@@ -3593,30 +3613,16 @@ func GetTCPReceiveBufferLimits(s tcpip.StackHandler) tcpip.ReceiveBufferSizeOpti
 // returns the new send buffer size.
 //
 // +checklocks:e.mu
-func (e *Endpoint) computeTCPSendBufferSize() int64 {
-	curSndBufSz := int64(e.getSendBufferSize())
-
-	// Auto tuning is disabled when the user explicitly sets the send
-	// buffer size with SO_SNDBUF option.
-	// Only this atomic flag is accessed without sndQueueMu; checklocks
-	// cannot express that leaf exception to the enclosing state guard.
-	disabled := &e.sndQueueInfo.TCPSndBufState.AutoTuneSndBufDisabled // +checklocksignore
-	if disabled.Load() == 1 {
+// +checklocks:e.sndQueueInfo.sndQueueMu
+func (e *Endpoint) computeTCPSendBufferSize(curSndBufSz int64) int64 {
+	if e.sndQueueInfo.AutoTuneSndBufDisabled.Load() == 1 {
 		return curSndBufSz
 	}
 
-	const packetOverheadFactor = 2
-	curMSS := e.snd.MaxPayloadSize
-	numSeg := InitialCwnd
-	if numSeg < e.snd.SndCwnd {
-		numSeg = e.snd.SndCwnd
-	}
-
-	// SndCwnd indicates the number of segments that can be sent. This means
-	// that the sender can send upto #SndCwnd segments and the send buffer
-	// size should be set to SndCwnd*MSS to accommodate sending of all the
-	// segments.
-	newSndBufSz := int64(numSeg * curMSS * packetOverheadFactor)
+	// Allow two congestion windows of full-sized segments, including
+	// the cost of each segment when segmentation offload is unavailable.
+	numSeg := max(InitialCwnd, e.snd.SndCwnd)
+	newSndBufSz := 2 * int64(numSeg) * int64(e.snd.MaxPayloadSize+sendSegmentOverhead)
 	if newSndBufSz < curSndBufSz {
 		return curSndBufSz
 	}
