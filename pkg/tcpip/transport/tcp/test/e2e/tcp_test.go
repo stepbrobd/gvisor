@@ -7001,7 +7001,7 @@ func TestConnectAvoidsBoundPorts(t *testing.T) {
 func TestPathMTUDiscovery(t *testing.T) {
 	// This test verifies the stack retransmits packets after it receives an
 	// ICMP packet indicating that the path MTU has been exceeded.
-	c := context.New(t, 1500)
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: 1500, Clock: faketime.NewManualClock()})
 	defer c.Cleanup()
 
 	// Create new connection with MSS of 1460.
@@ -7072,10 +7072,10 @@ func TestPathMTUDiscovery(t *testing.T) {
 	c.SendAck(context.TestInitialSequenceNumber+1, writeSize)
 	c.Stack().Pause()
 	c.Stack().Resume()
-	if _, err := c.EP.Write(bytes.NewReader(data[:maxPayload]), tcpip.WriteOptions{}); err != nil {
-		t.Fatalf("Write after MTU change: %s", err)
+	if n, err := c.EP.Write(bytes.NewReader(data[:maxPayload]), tcpip.WriteOptions{}); err != nil || n != maxPayload {
+		t.Fatalf("Write after MTU change = (%d, %v), want (%d, nil)", n, err, maxPayload)
 	}
-	receivePackets(c, []int{newMaxPayload, maxPayload - newMaxPayload}, -1, uint32(c.IRS)+1+writeSize)
+	_ = receivePackets(c, []int{newMaxPayload, maxPayload - newMaxPayload}, -1, uint32(c.IRS)+1+writeSize)
 }
 
 func TestTCPEndpointProbe(t *testing.T) {
