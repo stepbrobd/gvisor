@@ -1538,6 +1538,8 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
 				if listenEP := e.stack.FindTransportEndpoint(netProto, info.TransProto, newID, s.pkt.NICID); listenEP != nil {
 					tcpEP := listenEP.(*Endpoint)
 					if EndpointState(tcpEP.State()) == StateListen {
+						s.fromTimeWait = true
+						s.timeWaitSeq = e.snd.SndNxt
 						reuseTW = func() {
 							// enqueueSegment takes its own reference on
 							// success, so drop ours regardless of outcome.

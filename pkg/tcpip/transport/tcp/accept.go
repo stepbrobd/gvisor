@@ -231,6 +231,11 @@ func (l *listenContext) createConnectingEndpoint(s *segment, route *stack.Route,
 // +checklocks:e.mu
 func (e *Endpoint) startHandshake(s *segment, opts header.TCPSynOptions) (*handshake, tcpip.Error) {
 	isn := generateSecureISN(s.id, e.stack.Clock(), e.protocol.seqnumSecret)
+	// A direct reopen must advance past the previous connection's
+	// sequence space (RFC 9293 section 3.6.1).
+	if s.fromTimeWait && !s.timeWaitSeq.LessThan(isn) {
+		isn = s.timeWaitSeq + 1
+	}
 	route, err := e.listenCtx.findReplyRoute(s)
 	if err != nil {
 		return nil, err

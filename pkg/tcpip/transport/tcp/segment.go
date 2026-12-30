@@ -91,6 +91,11 @@ type segment struct {
 
 	// lost indicates if the segment is marked as lost by RACK.
 	lost bool
+
+	// A SYN redirected from TIME-WAIT carries the previous connection's
+	// final SND.NXT. Zero is a valid sequence number.
+	fromTimeWait bool
+	timeWaitSeq  seqnum.Value
 }
 
 func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *stack.PacketBuffer) (*segment, error) {

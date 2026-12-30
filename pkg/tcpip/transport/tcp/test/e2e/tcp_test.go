@@ -9073,7 +9073,12 @@ func TestTCPTimeWaitOutOfOrder(t *testing.T) {
 }
 
 func TestTCPTimeWaitNewSyn(t *testing.T) {
-	c := context.New(t, e2e.DefaultMTU)
+	// Keep time fixed so the clock alone cannot advance the local ISN.
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
 	defer c.Cleanup()
 
 	wq := &waiter.Queue{}
@@ -9203,7 +9208,11 @@ func TestTCPTimeWaitNewSyn(t *testing.T) {
 	b = c.GetPacket()
 	defer b.Release()
 	tcpHdr = header.IPv4(b.AsSlice()).Payload()
+	last := c.IRS + 2 // Sequence number of the final ACK.
 	c.IRS = seqnum.Value(tcpHdr.SequenceNumber())
+	if !last.LessThan(c.IRS) {
+		t.Errorf("reopened ISN = %d, want greater than previous sequence number %d", c.IRS, last)
+	}
 
 	ackHeaders = &context.Headers{
 		SrcPort: context.TestPort,
