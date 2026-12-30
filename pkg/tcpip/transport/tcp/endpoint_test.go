@@ -16,6 +16,7 @@ package tcp
 
 import (
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -30,11 +31,10 @@ func TestSendBufferStateSnapshot(t *testing.T) {
 	// Neither the initial nor updated endpoint state contains this value.
 	snapshot.AutoTuneSndBufDisabled.Store(2)
 
-	// The socket option callback does not take sndQueueMu. Join only after
-	// both accesses so that the wait group cannot serialize them.
+	// The snapshot may run before or after the socket option callback.
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		_ = ep.OnSetSendBufferSize(4096)
+		ep.OnSetSendBufferSize(4096, func(int64) {})
 	})
 	wg.Go(func() {
 		ep.sndQueueInfo.sndQueueMu.Lock()
@@ -51,6 +51,31 @@ func TestSendBufferStateSnapshot(t *testing.T) {
 	}
 	if got := snapshot.AutoTuneSndBufDisabled.Load(); got > 1 {
 		t.Errorf("snapshot AutoTuneSndBufDisabled = %d, want 0 or 1", got)
+	}
+}
+
+func TestOnSetSendBufferSizePublishesAtomically(t *testing.T) {
+	var ep Endpoint
+	const size = 4096
+	read := make(chan int64, 1)
+	ep.OnSetSendBufferSize(size, func(sz int64) {
+		// Auto tuning reads and stores the size under sndQueueMu, so it
+		// must not get the lock before the explicit size is stored.
+		go func() {
+			ep.sndQueueInfo.sndQueueMu.Lock()
+			defer ep.sndQueueInfo.sndQueueMu.Unlock()
+			read <- ep.ops.GetSendBufferSize()
+		}()
+		select {
+		case <-read:
+			t.Error("OnSetSendBufferSize stores the size without sndQueueMu")
+			read <- sz
+		case <-time.After(10 * time.Millisecond):
+		}
+		ep.ops.SetSendBufferSize(sz, false /* notify */)
+	})
+	if got := <-read; got != size {
+		t.Errorf("send buffer size under sndQueueMu = %d, want %d", got, size)
 	}
 }
 
