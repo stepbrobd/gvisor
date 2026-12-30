@@ -53,9 +53,9 @@ type SocketOptionsHandler interface {
 	HasNIC(v int32) bool
 
 	// OnSetSendBufferSize is invoked when the send buffer size for an endpoint is
-	// changed. The handler is invoked with the new value for the socket send
-	// buffer size. It also returns the newly set value.
-	OnSetSendBufferSize(v int64) (newSz int64)
+	// changed. The handler commits the effective send buffer size by invoking
+	// set once while holding any locks needed for atomic publication.
+	OnSetSendBufferSize(v int64, set func(int64))
 
 	// OnSetReceiveBufferSize is invoked by SO_RCVBUF and SO_RCVBUFFORCE. The
 	// handler validates/clamps v and commits the effective receive buffer size
@@ -111,8 +111,8 @@ func (*DefaultSocketOptionsHandler) HasNIC(int32) bool {
 }
 
 // OnSetSendBufferSize implements SocketOptionsHandler.OnSetSendBufferSize.
-func (*DefaultSocketOptionsHandler) OnSetSendBufferSize(v int64) (newSz int64) {
-	return v
+func (*DefaultSocketOptionsHandler) OnSetSendBufferSize(v int64, set func(int64)) {
+	set(v)
 }
 
 // WakeupWriters implements SocketOptionsHandler.WakeupWriters.
@@ -774,12 +774,13 @@ func (so *SocketOptions) SendBufferLimits() (min, max int64) {
 // stack handler should be invoked to set the send buffer size.
 func (so *SocketOptions) SetSendBufferSize(sendBufferSize int64, notify bool) {
 	if notify {
-		sendBufferSize = so.handler.OnSetSendBufferSize(sendBufferSize)
+		so.handler.OnSetSendBufferSize(sendBufferSize, func(sz int64) {
+			so.sendBufferSize.Store(sz)
+		})
+		so.handler.WakeupWriters()
+		return
 	}
 	so.sendBufferSize.Store(sendBufferSize)
-	if notify {
-		so.handler.WakeupWriters()
-	}
 }
 
 // GetReceiveBufferSize gets value for SO_RCVBUF option.

@@ -1987,12 +1987,13 @@ func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz int64, set func(int64)) {
 }
 
 // OnSetSendBufferSize implements tcpip.SocketOptionsHandler.OnSetSendBufferSize.
-func (e *Endpoint) OnSetSendBufferSize(sz int64) int64 {
-	// Only this atomic flag is accessed without sndQueueMu; checklocks
-	// cannot express that leaf exception to the enclosing state guard.
-	disabled := &e.sndQueueInfo.TCPSndBufState.AutoTuneSndBufDisabled // +checklocksignore
-	disabled.Store(1)
-	return sz
+func (e *Endpoint) OnSetSendBufferSize(sz int64, set func(int64)) {
+	// Commit the size together with the flag so that auto tuning cannot
+	// overwrite it with a size computed before the flag was set.
+	e.sndQueueInfo.sndQueueMu.Lock()
+	defer e.sndQueueInfo.sndQueueMu.Unlock()
+	e.sndQueueInfo.AutoTuneSndBufDisabled.Store(1)
+	set(sz)
 }
 
 // WakeupWriters implements tcpip.SocketOptionsHandler.WakeupWriters.
@@ -2709,7 +2710,9 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		e.setEndpointState(StateEstablished)
 		// Set the new auto tuned send buffer size after entering
 		// established state.
+		e.sndQueueInfo.sndQueueMu.Lock()
 		e.ops.SetSendBufferSize(e.computeTCPSendBufferSize(), false /* notify */)
+		e.sndQueueInfo.sndQueueMu.Unlock()
 		return &tcpip.ErrConnectStarted{}
 	}
 
@@ -3227,9 +3230,8 @@ func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketB
 //
 // +checklocks:e.mu
 func (e *Endpoint) updateSndBufferUsage(v int) {
-	sendBufferSize := e.getSendBufferSize()
 	e.sndQueueInfo.sndQueueMu.Lock()
-	notify := e.sndQueueInfo.SndBufUsed >= sendBufferSize>>1
+	notify := e.sndQueueInfo.SndBufUsed >= e.getSendBufferSize()>>1
 	e.sndQueueInfo.SndBufUsed -= v
 
 	// Get the new send buffer size with auto tuning, but do not set it
@@ -3240,11 +3242,13 @@ func (e *Endpoint) updateSndBufferUsage(v int) {
 	// a full buffer event occurs. This ensures that we don't wake up
 	// writers to queue just 1-2 segments and go back to sleep.
 	notify = notify && e.sndQueueInfo.SndBufUsed < int(newSndBufSz)>>1
-	e.sndQueueInfo.sndQueueMu.Unlock()
-
 	if notify {
 		// Set the new send buffer size calculated from auto tuning.
 		e.ops.SetSendBufferSize(newSndBufSz, false /* notify */)
+	}
+	e.sndQueueInfo.sndQueueMu.Unlock()
+
+	if notify {
 		e.waiterQueue.Notify(waiter.WritableEvents)
 	}
 }
@@ -3586,15 +3590,13 @@ func GetTCPReceiveBufferLimits(s tcpip.StackHandler) tcpip.ReceiveBufferSizeOpti
 // returns the new send buffer size.
 //
 // +checklocks:e.mu
+// +checklocks:e.sndQueueInfo.sndQueueMu
 func (e *Endpoint) computeTCPSendBufferSize() int64 {
 	curSndBufSz := int64(e.getSendBufferSize())
 
 	// Auto tuning is disabled when the user explicitly sets the send
 	// buffer size with SO_SNDBUF option.
-	// Only this atomic flag is accessed without sndQueueMu; checklocks
-	// cannot express that leaf exception to the enclosing state guard.
-	disabled := &e.sndQueueInfo.TCPSndBufState.AutoTuneSndBufDisabled // +checklocksignore
-	if disabled.Load() == 1 {
+	if e.sndQueueInfo.AutoTuneSndBufDisabled.Load() == 1 {
 		return curSndBufSz
 	}
 
