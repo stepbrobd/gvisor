@@ -81,6 +81,20 @@ go_library(
 )
 
 go_test(
+    name = "netstack_internal_test",
+    size = "small",
+    srcs = ["netstack_test.go"],
+    embed = [":netstack"],
+    deps = [
+        "//pkg/sentry/ktime",
+        "//pkg/sentry/socket",
+        "//pkg/tcpip",
+        "//pkg/usermem",
+        "//pkg/waiter",
+    ],
+)
+
+go_test(
     name = "netstack_test",
     srcs = ["stack_test.go"],
     deps = [

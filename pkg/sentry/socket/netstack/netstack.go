@@ -3502,6 +3502,11 @@ func (s *sock) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags 
 			block = false
 		}
 		if block {
+			// A non-atomic write may read more bytes than it accepts.
+			// Retry from the first unaccepted byte.
+			if int64(r.Len()) != src.NumBytes()-total {
+				r.Init(t, src.DropFirst64(total))
+			}
 			if ch == nil {
 				// We'll have to block. Register for notification and keep trying to
 				// send all the data.
