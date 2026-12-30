@@ -33,6 +33,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -54,6 +55,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -1199,6 +1201,106 @@ TEST_P(TcpSocketTest, SendProgressesAfterRcvBufShrinkWithUnreadData) {
     received += n;
   }
   sender.Join();
+}
+
+// Tests that small sends fill the send buffer, and that the socket takes the
+// same sends again after the receiver reads all of the data.
+TEST_P(TcpSocketTest, SmallSendsFillSendBuffer) {
+  constexpr int kBufferSize = 16 << 10;
+  ASSERT_THAT(setsockopt(connected_.get(), SOL_SOCKET, SO_SNDBUF, &kBufferSize,
+                         sizeof(kBufferSize)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(accepted_.get(), SOL_SOCKET, SO_RCVBUF, &kBufferSize,
+                         sizeof(kBufferSize)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(connected_.get(), IPPROTO_TCP, TCP_NODELAY,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+
+  struct pollfd pfd = {.fd = connected_.get(), .events = POLLOUT};
+  for (int round = 0; round < 3; round++) {
+    SCOPED_TRACE(absl::StrCat("round ", round));
+    // The buffer is full once it stays full for the poll timeout.
+    int sent = 0;
+    do {
+      char c = static_cast<char>(sent);
+      int n = 0;
+      while ((n = RetryEINTR(send)(connected_.get(), &c, 1, MSG_DONTWAIT)) ==
+             1) {
+        c = static_cast<char>(++sent);
+      }
+      ASSERT_THAT(n, SyscallFailsWithErrno(EWOULDBLOCK));
+      pfd.revents = 0;
+      ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 200), SyscallSucceeds());
+    } while (pfd.revents == POLLOUT);
+    ASSERT_EQ(pfd.revents, 0);
+
+    std::vector<char> buf(sent);
+    ASSERT_THAT(ReadFd(accepted_.get(), buf.data(), sent),
+                SyscallSucceedsWithValue(sent));
+    for (int i = 0; i < sent; i++) {
+      ASSERT_EQ(buf[i], static_cast<char>(i)) << "at offset " << i;
+    }
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeoutMillis),
+                SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLOUT);
+  }
+}
+
+// Tests that corked data is sent when the send buffer is full before the data
+// amounts to a full segment.
+TEST_P(TcpSocketTest, CorkedSendsFillSendBuffer) {
+  constexpr int kTotal = 256 << 10;
+  int received = 0;
+  ScopedThread receiver([&] {
+    std::vector<char> buf(64 << 10);
+    int n = 0;
+    while ((n = RetryEINTR(read)(accepted_.get(), buf.data(), buf.size())) >
+           0) {
+      received += n;
+    }
+    EXPECT_THAT(n, SyscallSucceeds());
+  });
+  // This also ends the receiver if an assertion fails. Data that stays corked
+  // would keep the FIN back.
+  auto shutdown_sender = Cleanup([&] {
+    setsockopt(connected_.get(), IPPROTO_TCP, TCP_CORK, &kSockOptOff,
+               sizeof(kSockOptOff));
+    shutdown(connected_.get(), SHUT_WR);
+  });
+
+  for (int size : {16 << 10, 32 << 10}) {
+    SCOPED_TRACE(absl::StrCat("SO_SNDBUF ", size));
+    ASSERT_THAT(setsockopt(connected_.get(), SOL_SOCKET, SO_SNDBUF, &size,
+                           sizeof(size)),
+                SyscallSucceeds());
+    // Send one byte first, so that the socket is not corked for the first time.
+    char buf[4096] = {};
+    for (int left : {1, kTotal}) {
+      ASSERT_THAT(setsockopt(connected_.get(), IPPROTO_TCP, TCP_CORK,
+                             &kSockOptOn, sizeof(kSockOptOn)),
+                  SyscallSucceeds());
+      while (left > 0) {
+        struct pollfd pfd = {.fd = connected_.get(), .events = POLLOUT};
+        ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeoutMillis),
+                    SyscallSucceedsWithValue(1));
+        int n =
+            RetryEINTR(send)(connected_.get(), buf,
+                             std::min<int>(left, sizeof(buf)), MSG_DONTWAIT);
+        if (n < 0) {
+          ASSERT_EQ(errno, EWOULDBLOCK);
+          continue;
+        }
+        left -= n;
+      }
+      ASSERT_THAT(setsockopt(connected_.get(), IPPROTO_TCP, TCP_CORK,
+                             &kSockOptOff, sizeof(kSockOptOff)),
+                  SyscallSucceeds());
+    }
+  }
+  shutdown_sender.Release()();
+  receiver.Join();
+  EXPECT_EQ(received, 2 * (kTotal + 1));
 }
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, TcpSocketTest,

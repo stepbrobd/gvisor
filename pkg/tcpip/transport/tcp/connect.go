@@ -1404,6 +1404,8 @@ func (e *Endpoint) handleSegmentLocked(s *segment) (cont bool, err tcpip.Error) 
 		}
 
 		e.snd.handleRcvdSegment(s)
+		// Sending can merge segments or leave no ACK due, so decide again.
+		e.maybeWakeupWriters(e.snd.SndUna != e.snd.SndNxt && e.snd.SndWnd != 0 /* ackDue */)
 	}
 
 	return true, nil

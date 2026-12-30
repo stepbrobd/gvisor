@@ -10289,6 +10289,533 @@ func generateRandomPayload(t *testing.T, n int) []byte {
 	return buf
 }
 
+const sendSegmentOverhead = tcp.SegOverheadSize - header.IPv4MaximumHeaderSize
+
+// ackAndWait acknowledges a number of bytes and waits until the endpoint has
+// processed the ACK.
+func ackAndWait(c *context.Context, acked int, wnd seqnum.Size) {
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagAck,
+		SeqNum: context.TestInitialSequenceNumber + 1, AckNum: c.IRS.Add(seqnum.Size(1 + acked)), RcvWnd: wnd,
+	})
+	c.Stack().Pause()
+	c.Stack().Resume()
+}
+
+func TestSendBufferSegmentOverhead(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 0, -1)
+	const writes = 16
+	c.EP.SocketOptions().SetSendBufferSize(int64(writes*(1+sendSegmentOverhead)), true)
+	we, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	c.WQ.EventRegister(&we)
+	defer c.WQ.EventUnregister(&we)
+	// Each round must get the whole buffer back from the previous one.
+	for round := range 3 {
+		// The closed peer window keeps the writes queued separately.
+		for i := range writes {
+			if n, err := c.EP.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil || n != 1 {
+				t.Fatalf("round %d: Write %d = (%d, %v), want (1, nil)", round, i, n, err)
+			}
+		}
+		if got := c.EP.Readiness(waiter.WritableEvents); got != 0 {
+			t.Errorf("round %d: full send buffer writable: %v", round, got)
+		}
+		if _, err := c.EP.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); !cmp.Equal(err, &tcpip.ErrWouldBlock{}) {
+			t.Fatalf("round %d: Write to full send buffer: got %v, want ErrWouldBlock", round, err)
+		}
+
+		// Opening the window merges the writes, which releases the overhead
+		// of all but one segment before any data is acknowledged.
+		ackAndWait(c, round*writes, 30000)
+		b := c.GetPacket()
+		checker.IPv4(t, b, checker.PayloadLen(header.TCPMinimumSize+writes))
+		b.Release()
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("round %d: merge did not wake the writer", round)
+		}
+		if got := c.EP.Readiness(waiter.WritableEvents); got == 0 {
+			t.Errorf("round %d: send buffer not writable after merge", round)
+		}
+		ackAndWait(c, (round+1)*writes, 0)
+	}
+}
+
+func TestSendBufferPartialACKWakesWriter(t *testing.T) {
+	const size = 4096
+	for _, test := range []struct {
+		name string
+		// The first write is sent and the second one is corked.
+		sent, corked, acked int
+		wnd                 seqnum.Size
+		want                bool
+	}{
+		{name: "closed window", sent: size, acked: size/2 + 1, want: true},
+		{name: "closed window and half the payload left", sent: size, acked: size / 2},
+		{name: "nothing in flight", sent: 1, corked: size - 1 - 2*sendSegmentOverhead, acked: 1, wnd: 30000, want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    faketime.NewManualClock(),
+			})
+			defer c.Cleanup()
+			c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, 30000, -1, []byte{header.TCPOptionMSS, 4, 0x20, 0})
+			c.EP.SocketOptions().SetSendBufferSize(size, true)
+			for _, n := range []int{test.sent, test.corked} {
+				if n == 0 {
+					break
+				}
+				if got, err := c.EP.Write(bytes.NewReader(make([]byte, n)), tcpip.WriteOptions{}); err != nil || got != int64(n) {
+					t.Fatalf("Write = (%d, %v), want (%d, nil)", got, err, n)
+				}
+				c.EP.SocketOptions().SetCorkOption(true)
+			}
+			c.ReceiveAndCheckPacket(make([]byte, test.sent), 0, test.sent)
+
+			w, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+			c.WQ.EventRegister(&w)
+			defer c.WQ.EventUnregister(&w)
+			if got := c.EP.Readiness(waiter.WritableEvents); got != 0 {
+				t.Fatalf("full send buffer writable: %v", got)
+			}
+			// The segment that is left still occupies more than half the
+			// buffer, and no ACK is due.
+			ackAndWait(c, test.acked, test.wnd)
+			if got := c.EP.Readiness(waiter.WritableEvents); got == 0 {
+				t.Fatal("send buffer not writable after partial ACK")
+			}
+			woken := false
+			select {
+			case <-ch:
+				woken = true
+			default:
+			}
+			if woken != test.want {
+				t.Errorf("partial ACK woke the writer: %t, want %t", woken, test.want)
+			}
+		})
+	}
+}
+
+func TestSendBufferWritableDuringMerge(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, 30000, -1, []byte{header.TCPOptionMSS, 4, 0x20, 0})
+	const size = 4096
+	c.EP.SocketOptions().SetSendBufferSize(size, true)
+	c.EP.SocketOptions().SetCorkOption(true)
+	write := func(n int) {
+		if got, err := c.EP.Write(bytes.NewReader(make([]byte, n)), tcpip.WriteOptions{}); err != nil || got != int64(n) {
+			t.Errorf("Write = (%d, %v), want (%d, nil)", got, err, n)
+		}
+	}
+	// One corked segment has room for these writes, but not for the overhead
+	// of a second segment.
+	const writes = sendSegmentOverhead - 1
+	write(size - sendSegmentOverhead - 1 - writes)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range writes {
+			write(1)
+		}
+	}()
+	for {
+		if got := c.EP.Readiness(waiter.WritableEvents); got == 0 {
+			t.Error("send buffer not writable while a write is merged")
+			<-done
+			return
+		}
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
+}
+
+func TestSendBufferHoldsWakeupWhileACKIsDue(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, 30000, -1, []byte{header.TCPOptionMSS, 4, 4, 0})
+	const (
+		segments = 8
+		size     = 1024
+	)
+	c.EP.SocketOptions().SetSendBufferSize(int64(segments*(size+sendSegmentOverhead)), true)
+	data := make([]byte, segments*size)
+	for i := 0; i < segments; i++ {
+		if n, err := c.EP.Write(bytes.NewReader(data[i*size:][:size]), tcpip.WriteOptions{}); err != nil || n != size {
+			t.Fatalf("Write %d = (%d, %v), want (%d, nil)", i, n, err, size)
+		}
+		c.ReceiveAndCheckPacket(data, i*size, size)
+	}
+
+	w, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	c.WQ.EventRegister(&w)
+	defer c.WQ.EventUnregister(&w)
+	// One wakeup covers the space that several ACKs free.
+	for i := 1; i < segments; i++ {
+		ackAndWait(c, i*size, 30000)
+		if got := c.EP.Readiness(waiter.WritableEvents); got == 0 {
+			t.Errorf("send buffer not writable after ACK %d", i)
+		}
+		woken := false
+		select {
+		case <-ch:
+			woken = true
+		default:
+		}
+		if want := i == segments/2+1; woken != want {
+			t.Errorf("ACK %d woke the writer: %t, want %t", i, woken, want)
+		}
+	}
+}
+
+func TestSendBufferWakesWriterBeforeSending(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	const (
+		segments = 32
+		size     = 1024
+		window   = 2
+	)
+	c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, window*size, -1, []byte{header.TCPOptionMSS, 4, 4, 0})
+	c.EP.SocketOptions().SetSendBufferSize(int64(segments*(size+sendSegmentOverhead)), true)
+	data := make([]byte, size)
+	for i := range segments {
+		if n, err := c.EP.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil || n != size {
+			t.Fatalf("Write %d = (%d, %v), want (%d, nil)", i, n, err, size)
+		}
+	}
+
+	segmentsSent := c.Stack().Stats().TCP.SegmentsSent
+	wakeups := make(chan uint64, segments)
+	w := waiter.NewFunctionEntry(waiter.WritableEvents, func(waiter.EventMask) {
+		wakeups <- segmentsSent.Value()
+	})
+	c.WQ.EventRegister(&w)
+	defer c.WQ.EventUnregister(&w)
+	// Each ACK covers all data in flight, and the queued data that follows it
+	// makes the next ACK due.
+	for acked := window; acked <= segments/2+window; acked += window {
+		sent := segmentsSent.Value()
+		ackAndWait(c, acked*size, window*size)
+		if got, want := len(wakeups) != 0, acked > segments/2; got != want {
+			t.Fatalf("ACK of %d segments woke the writer: %t, want %t", acked, got, want)
+		}
+		if len(wakeups) != 0 {
+			if got := <-wakeups; got != sent {
+				t.Errorf("ACK of %d segments sent %d segments before it woke the writer, want 0", acked, got-sent)
+			}
+		}
+	}
+}
+
+func TestSendBufferClosingWindowWakesWriter(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, 30000, -1, []byte{header.TCPOptionMSS, 4, 4, 0})
+	const (
+		segments = 8
+		size     = 1024
+	)
+	c.EP.SocketOptions().SetSendBufferSize(int64(segments*(size+sendSegmentOverhead)), true)
+	for i := range segments {
+		if n, err := c.EP.Write(bytes.NewReader(make([]byte, size)), tcpip.WriteOptions{}); err != nil || n != size {
+			t.Fatalf("Write %d = (%d, %v), want (%d, nil)", i, n, err, size)
+		}
+	}
+
+	w, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	c.WQ.EventRegister(&w)
+	defer c.WQ.EventUnregister(&w)
+	ackAndWait(c, 2*size, 30000)
+	select {
+	case <-ch:
+		t.Error("ACK woke the writer with more ACKs due")
+	default:
+	}
+	// The peer closes its window without accepting the data in flight.
+	ackAndWait(c, 2*size, 0)
+	select {
+	case <-ch:
+	default:
+		t.Error("closing the peer window did not wake the writer")
+	}
+}
+
+func TestSendBufferFilledByCorkedSegment(t *testing.T) {
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    clock,
+	})
+	defer c.Cleanup()
+	const (
+		size = 4096
+		mss  = 4000
+	)
+	c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, 30000, -1, []byte{header.TCPOptionMSS, 4, mss >> 8, mss & 0xff})
+	c.EP.SocketOptions().SetSendBufferSize(size, true)
+	c.EP.SocketOptions().SetCorkOption(true)
+
+	offset := 0
+	for round := range 3 {
+		// The buffer is full before the corked segment has a full MSS.
+		written := 0
+		for {
+			n, err := c.EP.Write(bytes.NewReader(make([]byte, 500)), tcpip.WriteOptions{})
+			if cmp.Equal(err, &tcpip.ErrWouldBlock{}) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("round %d: Write after %d bytes: %s", round, written, err)
+			}
+			written += int(n)
+		}
+		if want := int(size - sendSegmentOverhead); written != want {
+			t.Fatalf("round %d: wrote %d bytes, want %d", round, written, want)
+		}
+		c.ReceiveAndCheckPacket(make([]byte, offset+written), offset, written)
+		offset += written
+		ackAndWait(c, offset, 30000)
+
+		// A segment that does not fill the buffer waits for the cork timer.
+		if n, err := c.EP.Write(bytes.NewReader([]byte{0}), tcpip.WriteOptions{}); err != nil || n != 1 {
+			t.Fatalf("round %d: Write = (%d, %v), want (1, nil)", round, n, err)
+		}
+		if p := c.GetPacketNonBlocking(); p != nil {
+			p.Release()
+			t.Fatalf("round %d: sent a corked segment that does not fill the buffer", round)
+		}
+		clock.Advance(tcp.MinRTO)
+		c.ReceiveAndCheckPacket(make([]byte, offset+1), offset, 1)
+		offset++
+		ackAndWait(c, offset, 30000)
+	}
+}
+
+func TestSendBufferStillFullAfterACK(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1)
+	const segments = 8
+	for i := range segments {
+		if n, err := c.EP.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil || n != 1 {
+			t.Fatalf("Write %d = (%d, %v), want (1, nil)", i, n, err)
+		}
+	}
+	c.EP.SocketOptions().SetSendBufferSize(int64(2*(1+sendSegmentOverhead)), true)
+
+	w, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	c.WQ.EventRegister(&w)
+	defer c.WQ.EventUnregister(&w)
+	for _, test := range []struct {
+		acked int
+		want  bool
+	}{
+		{segments - 2, false},
+		{segments - 1, true},
+	} {
+		ackAndWait(c, test.acked, 0)
+		if got := c.EP.Readiness(waiter.WritableEvents) != 0; got != test.want {
+			t.Errorf("after ACK %d: send buffer writable: %t, want %t", test.acked, got, test.want)
+		}
+		woken := false
+		select {
+		case <-ch:
+			woken = true
+		default:
+		}
+		if woken != test.want {
+			t.Errorf("ACK %d woke the writer: %t, want %t", test.acked, woken, test.want)
+		}
+	}
+}
+
+func TestSendBufferResizeWakesWriter(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 0, -1)
+	const size = tcp.MinBufferSize - sendSegmentOverhead
+	c.EP.SocketOptions().SetSendBufferSize(tcp.MinBufferSize, true)
+	if n, err := c.EP.Write(bytes.NewReader(make([]byte, size)), tcpip.WriteOptions{}); err != nil || n != int64(size) {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, size)
+	}
+
+	w, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	c.WQ.EventRegister(&w)
+	defer c.WQ.EventUnregister(&w)
+	if got := c.EP.Readiness(waiter.WritableEvents); got != 0 {
+		t.Fatalf("full send buffer writable: %v", got)
+	}
+	c.EP.SocketOptions().SetSendBufferSize(tcp.MinBufferSize, true)
+	select {
+	case <-ch:
+		t.Error("resize woke the writer of a full buffer")
+	default:
+	}
+	// No ACK can wake the writer while the peer window stays closed.
+	c.EP.SocketOptions().SetSendBufferSize(tcp.MinBufferSize+1, true)
+	select {
+	case <-ch:
+	default:
+		t.Fatal("buffer growth did not wake the writer")
+	}
+	if n, err := c.EP.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil || n != 1 {
+		t.Errorf("Write after resize = (%d, %v), want (1, nil)", n, err)
+	}
+}
+
+func TestSendBufferAfterRestore(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.Stack().SetAllowLiveTCPMigration(true)
+	c.Stack().SetRemoveConf(true)
+	c.CreateConnected(context.TestInitialSequenceNumber, 0, -1)
+	const size = tcp.MinBufferSize - sendSegmentOverhead
+	c.EP.SocketOptions().SetSendBufferSize(tcp.MinBufferSize, true)
+	if n, err := c.EP.Write(bytes.NewReader(make([]byte, size)), tcpip.WriteOptions{}); err != nil || n != int64(size) {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, size)
+	}
+
+	restored, _ := saveAndRestore(t, c)
+	endpoints := restored.RegisteredEndpoints()
+	if len(endpoints) != 1 {
+		t.Fatalf("restored %d endpoints, want 1", len(endpoints))
+	}
+	ep := endpoints[0].(tcpip.Endpoint)
+	if got := ep.Readiness(waiter.WritableEvents); got != 0 {
+		t.Errorf("restored full send buffer writable: %v", got)
+	}
+	ep.SocketOptions().SetSendBufferSize(tcp.MinBufferSize+1, true)
+	if got := ep.Readiness(waiter.WritableEvents); got == 0 {
+		t.Error("restored send buffer not writable after increasing its size")
+	}
+}
+
+type sendBufferReader struct {
+	*bytes.Reader
+	beforeRead func()
+}
+
+func (r *sendBufferReader) Read(p []byte) (int, error) {
+	if f := r.beforeRead; f != nil {
+		r.beforeRead = nil
+		f()
+	}
+	return r.Reader.Read(p)
+}
+
+func TestSendBufferSplitDuringWrite(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, 0, -1, []byte{header.TCPOptionMSS, 4, 8, 0})
+	const size = 4096
+	c.EP.SocketOptions().SetSendBufferSize(int64(size+sendSegmentOverhead+1), true)
+	data := make([]byte, size+1)
+	if n, err := c.EP.Write(bytes.NewReader(data[:size]), tcpip.WriteOptions{}); err != nil || n != size {
+		t.Fatalf("first Write = (%d, %v), want (%d, nil)", n, err, size)
+	}
+
+	// Opening the window splits the queued data while Write has dropped
+	// the endpoint lock to read the last byte.
+	r := &sendBufferReader{bytes.NewReader(data[size:]), func() {
+		ackAndWait(c, 0, 30000)
+		if got := c.EP.Readiness(waiter.WritableEvents); got != 0 {
+			t.Errorf("send buffer writable after split: %v", got)
+		}
+	}}
+	if n, err := c.EP.Write(r, tcpip.WriteOptions{}); err != nil || n != 1 {
+		t.Fatalf("second Write = (%d, %v), want (1, nil)", n, err)
+	}
+	c.ReceiveAndCheckPacket(data, 0, size/2)
+	c.ReceiveAndCheckPacket(data, size/2, size/2)
+	c.SendAck(context.TestInitialSequenceNumber+1, size)
+	c.ReceiveAndCheckPacket(data, size, 1)
+	ackAndWait(c, size+1, 30000)
+	if got := c.EP.Readiness(waiter.WritableEvents); got == 0 {
+		t.Error("send buffer not writable after final ACK")
+	}
+}
+
+func TestSendBufferACKAndWritesDuringWrite(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1)
+	const size = 8
+	c.EP.SocketOptions().SetSendBufferSize(int64(size*(1+sendSegmentOverhead)), true)
+	write := func(n int) {
+		t.Helper()
+		if got, err := c.EP.Write(bytes.NewReader(make([]byte, n)), tcpip.WriteOptions{}); err != nil || got != int64(n) {
+			t.Fatalf("Write = (%d, %v), want (%d, nil)", got, err, n)
+		}
+	}
+	write(size)
+	c.GetPacket().Release()
+
+	// Write has dropped the endpoint lock to read the last byte when an ACK
+	// drains the queue and closes the window. Other writes then queue the
+	// same amount of payload again, in more segments.
+	r := &sendBufferReader{bytes.NewReader([]byte{1}), func() {
+		ackAndWait(c, size, 0)
+		for range size {
+			write(1)
+		}
+	}}
+	if n, err := c.EP.Write(r, tcpip.WriteOptions{}); n != 0 || !cmp.Equal(err, &tcpip.ErrWouldBlock{}) {
+		t.Errorf("Write to refilled queue = (%d, %v), want (0, ErrWouldBlock)", n, err)
+	}
+}
+
 func TestSendBufferTuning(t *testing.T) {
 	const maxPayload = 536
 	const mtu = header.TCPMinimumSize + header.IPv4MinimumSize + e2e.MaxTCPOptionSize + maxPayload
@@ -10308,7 +10835,7 @@ func TestSendBufferTuning(t *testing.T) {
 			defer c.Cleanup()
 
 			// Set the stack option for send buffer size.
-			const defaultSndBufSz = maxPayload * tcp.InitialCwnd
+			const defaultSndBufSz = (maxPayload + sendSegmentOverhead) * tcp.InitialCwnd
 			const maxSndBufSz = defaultSndBufSz * 10
 			{
 				opt := tcpip.TCPSendBufferSizeRangeOption{Min: 1, Default: defaultSndBufSz, Max: maxSndBufSz}
@@ -10320,15 +10847,15 @@ func TestSendBufferTuning(t *testing.T) {
 			c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
 
 			oldSz := c.EP.SocketOptions().GetSendBufferSize()
-			if oldSz != defaultSndBufSz {
+			if oldSz != int64(defaultSndBufSz) {
 				t.Fatalf("Wrong send buffer size got %d want %d", oldSz, defaultSndBufSz)
 			}
 
 			if tc.autoTuningDisabled {
-				c.EP.SocketOptions().SetSendBufferSize(defaultSndBufSz, true /* notify */)
+				c.EP.SocketOptions().SetSendBufferSize(int64(defaultSndBufSz), true /* notify */)
 			}
 
-			data := make([]byte, maxPayload)
+			data := make([]byte, maxPayload*tcp.InitialCwnd)
 			for i := range data {
 				data[i] = byte(i)
 			}
@@ -10337,24 +10864,19 @@ func TestSendBufferTuning(t *testing.T) {
 			c.WQ.EventRegister(&w)
 			defer c.WQ.EventUnregister(&w)
 
-			bytesRead := 0
-			for {
-				// Packets will be sent till the send buffer
-				// size is reached.
-				var r bytes.Reader
-				r.Reset(data[bytesRead : bytesRead+maxPayload])
-				_, err := c.EP.Write(&r, tcpip.WriteOptions{})
-				if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-					break
+			for offset := 0; offset < len(data); offset += maxPayload {
+				r := bytes.NewReader(data[offset : offset+maxPayload])
+				if n, err := c.EP.Write(r, tcpip.WriteOptions{}); err != nil || n != maxPayload {
+					t.Fatalf("Write at %d = (%d, %v), want (%d, nil)", offset, n, err, maxPayload)
 				}
-
-				c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, 0)
-				bytesRead += maxPayload
-				data = append(data, data...)
+				c.ReceiveAndCheckPacket(data, offset, maxPayload)
+			}
+			if n, err := c.EP.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); n != 0 || !cmp.Equal(err, &tcpip.ErrWouldBlock{}) {
+				t.Fatalf("Write to full send buffer = (%d, %v), want (0, ErrWouldBlock)", n, err)
 			}
 
 			// Send an ACK and wait for connection to become writable again.
-			c.SendAck(seqnum.Value(context.TestInitialSequenceNumber).Add(1), bytesRead)
+			c.SendAck(seqnum.Value(context.TestInitialSequenceNumber).Add(1), len(data))
 			select {
 			case <-ch:
 				if err := c.EP.LastError(); err != nil {
@@ -10371,7 +10893,7 @@ func TestSendBufferTuning(t *testing.T) {
 				if err := c.EP.GetSockOpt(&info); err != nil {
 					t.Fatalf("GetSockOpt failed: %v", err)
 				}
-				outSz = int64(info.SndCwnd) * packetOverheadFactor * maxPayload
+				outSz = int64(info.SndCwnd) * packetOverheadFactor * int64(maxPayload+sendSegmentOverhead)
 			}
 
 			if newSz := c.EP.SocketOptions().GetSendBufferSize(); newSz != outSz {

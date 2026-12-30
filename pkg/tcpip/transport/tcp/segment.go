@@ -34,12 +34,16 @@ type queueFlags uint8
 const (
 	// SegOverheadSize is the size of an empty seg in memory including packet
 	// buffer overhead. It is advised to use SegOverheadSize instead of segSize
-	// in all cases where accounting for segment memory overhead is important.
+	// to account for the memory overhead of received segments.
 	SegOverheadSize = segSize + stack.PacketBufferStructSize + header.IPv4MaximumHeaderSize
 
 	recvQ queueFlags = 1 << iota
 	sendQ
 )
+
+// sendSegmentOverhead is the size of an empty segment on the write list. Its
+// packet buffer holds no network header, unlike that of a received segment.
+const sendSegmentOverhead = segSize + stack.PacketBufferStructSize
 
 var segmentPool = sync.Pool{
 	New: func() any {
@@ -197,7 +201,7 @@ func (s *segment) setOwner(ep *Endpoint, qFlags queueFlags) {
 	case recvQ:
 		ep.updateReceiveMemUsed(s.segMemSize())
 	case sendQ:
-		// no memory account for sendQ yet.
+		// The send buffer is charged by write list membership.
 	default:
 		panic(fmt.Sprintf("unexpected queue flag %b", qFlags))
 	}
@@ -212,7 +216,7 @@ func (s *segment) DecRef() {
 			case recvQ:
 				s.ep.updateReceiveMemUsed(-s.segMemSize())
 			case sendQ:
-				// no memory accounting for sendQ yet.
+				// The send buffer is charged by write list membership.
 			default:
 				panic(fmt.Sprintf("unexpected queue flag %b set for segment", s.qFlags))
 			}
