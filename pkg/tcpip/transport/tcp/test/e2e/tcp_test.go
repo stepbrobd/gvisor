@@ -10289,6 +10289,83 @@ func generateRandomPayload(t *testing.T, n int) []byte {
 	return buf
 }
 
+func TestSendBufferSegmentOverhead(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	// Keep the writes queued separately until the peer opens its window.
+	c.CreateConnected(context.TestInitialSequenceNumber, 0, -1)
+	const writes = 16
+	const overhead = tcp.SegOverheadSize - header.IPv4MaximumHeaderSize
+	c.EP.SocketOptions().SetSendBufferSize(int64(writes*(1+overhead)), true)
+	for i := 0; i < writes; i++ {
+		if n, err := c.EP.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil || n != 1 {
+			t.Fatalf("Write %d = (%d, %v), want (1, nil)", i, n, err)
+		}
+	}
+	if got := c.EP.Readiness(waiter.WritableEvents); got != 0 {
+		t.Errorf("full send buffer writable: %v", got)
+	}
+	if _, err := c.EP.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); !cmp.Equal(err, &tcpip.ErrWouldBlock{}) {
+		t.Fatalf("Write to full send buffer: got %v, want ErrWouldBlock", err)
+	}
+
+	// Merging the writes releases the extra segment headers before any ACK.
+	we, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	c.WQ.EventRegister(&we)
+	defer c.WQ.EventUnregister(&we)
+	c.SendAck(context.TestInitialSequenceNumber+1, 0)
+	b := c.GetPacket()
+	defer b.Release()
+	checker.IPv4(t, b, checker.PayloadLen(header.TCPMinimumSize+writes))
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal("merge did not wake the writer")
+	}
+	if got := c.EP.Readiness(waiter.WritableEvents); got == 0 {
+		t.Error("send buffer not writable after merge")
+	}
+}
+
+type windowOpeningReader struct {
+	*bytes.Reader
+	c *context.Context
+}
+
+func (r windowOpeningReader) Read(p []byte) (int, error) {
+	r.c.SendAck(context.TestInitialSequenceNumber+1, 0)
+	r.c.Stack().Pause()
+	r.c.Stack().Resume()
+	return r.Reader.Read(p)
+}
+
+func TestSendBufferSplitDuringWrite(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 0, -1)
+	const size = 4096
+	const overhead = tcp.SegOverheadSize - header.IPv4MaximumHeaderSize
+	c.EP.SocketOptions().SetSendBufferSize(int64(size+overhead+1), true)
+	if n, err := c.EP.Write(bytes.NewReader(make([]byte, size)), tcpip.WriteOptions{}); err != nil || n != size {
+		t.Fatalf("first Write = (%d, %v), want (%d, nil)", n, err, size)
+	}
+
+	// Opening the window splits the queued data while Write has dropped
+	// the endpoint lock to read the last byte.
+	r := windowOpeningReader{bytes.NewReader([]byte{1}), c}
+	if n, err := c.EP.Write(r, tcpip.WriteOptions{}); err != nil || n != 1 {
+		t.Fatalf("second Write = (%d, %v), want (1, nil)", n, err)
+	}
+}
+
 func TestSendBufferTuning(t *testing.T) {
 	const maxPayload = 536
 	const mtu = header.TCPMinimumSize + header.IPv4MinimumSize + e2e.MaxTCPOptionSize + maxPayload

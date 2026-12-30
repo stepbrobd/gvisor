@@ -290,6 +290,18 @@ type sndQueueInfo struct {
 
 	// +checklocks:sndQueueMu
 	TCPSndBufState
+
+	// segments counts data segments on the write list, including splits.
+	// +checklocks:sndQueueMu
+	segments int
+}
+
+// used includes the fixed cost of each data segment and its packet buffer.
+// SndBufUsed counts only payload bytes.
+//
+// +checklocks:sq.sndQueueMu
+func (sq *sndQueueInfo) used() int {
+	return sq.SndBufUsed + sq.segments*(segSize+stack.PacketBufferStructSize)
 }
 
 // CloneState clones sq into other. The caller must exclusively own other.
@@ -1005,7 +1017,7 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 		if (mask & waiter.WritableEvents) != 0 {
 			e.sndQueueInfo.sndQueueMu.Lock()
 			sndBufSize := e.getSendBufferSize()
-			if e.sndQueueInfo.SndClosed || e.sndQueueInfo.SndBufUsed < sndBufSize {
+			if e.sndQueueInfo.SndClosed || e.sndQueueInfo.used() < sndBufSize {
 				result |= waiter.WritableEvents
 			}
 			if e.sndQueueInfo.SndClosed {
@@ -1073,6 +1085,7 @@ func (e *Endpoint) purgeWriteQueue() {
 			s.DecRef()
 		}
 		e.sndQueueInfo.SndBufUsed = 0
+		e.sndQueueInfo.segments = 0
 		e.sndQueueInfo.SndClosed = true
 		e.snd.SndNxt = e.snd.SndUna
 	}
@@ -1633,7 +1646,7 @@ func (e *Endpoint) checkReadLocked() tcpip.Error {
 // indicating the reason why it's not writable.
 // +checklocks:e.mu
 // +checklocks:e.sndQueueInfo.sndQueueMu
-func (e *Endpoint) isEndpointWritableLocked() (int, tcpip.Error) {
+func (e *Endpoint) isEndpointWritableLocked(used int) (int, tcpip.Error) {
 	// The endpoint cannot be written to if it's not connected.
 	switch s := e.EndpointState(); {
 	case s == StateError:
@@ -1657,7 +1670,7 @@ func (e *Endpoint) isEndpointWritableLocked() (int, tcpip.Error) {
 	}
 
 	sndBufSize := e.getSendBufferSize()
-	avail := sndBufSize - e.sndQueueInfo.SndBufUsed
+	avail := sndBufSize - used
 	if avail <= 0 {
 		return 0, &tcpip.ErrWouldBlock{}
 	}
@@ -1712,7 +1725,9 @@ func (e *Endpoint) queueSegment(p tcpip.Payloader, opts tcpip.WriteOptions) (*se
 	e.sndQueueInfo.sndQueueMu.Lock()
 	defer e.sndQueueInfo.sndQueueMu.Unlock()
 
-	avail, err := e.isEndpointWritableLocked()
+	payload := e.sndQueueInfo.SndBufUsed
+	used := e.sndQueueInfo.used()
+	avail, err := e.isEndpointWritableLocked(used)
 	if err != nil {
 		e.stats.WriteErrors.WriteClosed.Increment()
 		return nil, 0, err
@@ -1729,10 +1744,14 @@ func (e *Endpoint) queueSegment(p tcpip.Payloader, opts tcpip.WriteOptions) (*se
 	}
 
 	if !opts.Atomic {
-		// Since we released locks in between it's possible that the
-		// endpoint transitioned to a CLOSED/ERROR states so make
-		// sure endpoint is still writable before trying to write.
-		avail, err := e.isEndpointWritableLocked()
+		// Recheck the endpoint state and account for concurrent writes.
+		// Splitting existing segments while copying can increase overhead
+		// without adding payload. Do not discard bytes already read from
+		// the payloader in that case.
+		if e.sndQueueInfo.SndBufUsed > payload {
+			used = e.sndQueueInfo.used()
+		}
+		avail, err := e.isEndpointWritableLocked(used)
 		if err != nil {
 			e.stats.WriteErrors.WriteClosed.Increment()
 			buf.Release()
@@ -1750,6 +1769,7 @@ func (e *Endpoint) queueSegment(p tcpip.Payloader, opts tcpip.WriteOptions) (*se
 	size := int(buf.Size())
 	s := newOutgoingSegment(e.TransportEndpointInfo.ID, e.stack.Clock(), buf, e.ops.GetMark())
 	e.sndQueueInfo.SndBufUsed += size
+	e.sndQueueInfo.segments++
 	e.snd.writeList.PushBack(s)
 
 	return s, size, nil
@@ -2004,7 +2024,8 @@ func (e *Endpoint) WakeupWriters() {
 
 	sendBufferSize := e.getSendBufferSize()
 	e.sndQueueInfo.sndQueueMu.Lock()
-	notify := (sendBufferSize - e.sndQueueInfo.SndBufUsed) >= e.sndQueueInfo.SndBufUsed>>1
+	used := e.sndQueueInfo.used()
+	notify := (sendBufferSize - used) >= used>>1
 	e.sndQueueInfo.sndQueueMu.Unlock()
 
 	if notify {
@@ -3207,15 +3228,16 @@ func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketB
 	}
 }
 
-// updateSndBufferUsage is called by when room opens up in the send buffer. The
-// number of newly available bytes is v.
+// updateSndBufferUsage releases acknowledged payload and the overhead of
+// segments removed by an ACK or a merge.
 //
 // +checklocks:e.mu
-func (e *Endpoint) updateSndBufferUsage(v int) {
+func (e *Endpoint) updateSndBufferUsage(payload, segments int) {
 	sendBufferSize := e.getSendBufferSize()
 	e.sndQueueInfo.sndQueueMu.Lock()
-	notify := e.sndQueueInfo.SndBufUsed >= sendBufferSize>>1
-	e.sndQueueInfo.SndBufUsed -= v
+	notify := e.sndQueueInfo.used() >= sendBufferSize>>1
+	e.sndQueueInfo.SndBufUsed -= payload
+	e.sndQueueInfo.segments -= segments
 
 	// Get the new send buffer size with auto tuning, but do not set it
 	// unless we decide to notify the writers.
@@ -3224,7 +3246,7 @@ func (e *Endpoint) updateSndBufferUsage(v int) {
 	// We only notify when there is half the sendBufferSize available after
 	// a full buffer event occurs. This ensures that we don't wake up
 	// writers to queue just 1-2 segments and go back to sleep.
-	notify = notify && e.sndQueueInfo.SndBufUsed < int(newSndBufSz)>>1
+	notify = notify && e.sndQueueInfo.used() < int(newSndBufSz)>>1
 	e.sndQueueInfo.sndQueueMu.Unlock()
 
 	if notify {

@@ -741,6 +741,9 @@ func (s *sender) splitSeg(seg *segment, size int) {
 	nSeg.pkt.Data().TrimFront(size)
 	nSeg.sequenceNumber.UpdateForward(seqnum.Size(size))
 	s.writeList.InsertAfter(seg, nSeg)
+	s.ep.sndQueueInfo.sndQueueMu.Lock()
+	s.ep.sndQueueInfo.segments++
+	s.ep.sndQueueInfo.sndQueueMu.Unlock()
 
 	// The segment being split does not carry PUSH flag because it is
 	// followed by the newly split segment.
@@ -895,6 +898,7 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 			// triggering bugs in poorly written DNS
 			// implementations.
 			var nextTooBig bool
+			merged := 0
 			for nSeg := seg.Next(); nSeg != nil && nSeg.payloadSize() != 0; nSeg = seg.Next() {
 				if seg.payloadSize()+nSeg.payloadSize() > available {
 					nextTooBig = true
@@ -903,6 +907,10 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 				seg.merge(nSeg)
 				s.writeList.Remove(nSeg)
 				nSeg.DecRef()
+				merged++
+			}
+			if merged != 0 {
+				s.ep.updateSndBufferUsage(0, merged)
 			}
 			if !nextTooBig {
 				nagle := s.Outstanding > 0 && s.ep.ops.GetDelayOption() &&
@@ -1706,6 +1714,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		acked := s.SndUna.Size(ack)
 		s.SndUna = ack
 		ackLeft := acked
+		removed := 0
 		originalOutstanding := s.Outstanding
 		for ackLeft > 0 {
 			// We use logicalLen here because we can have FIN
@@ -1737,6 +1746,12 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			}
 
 			s.writeList.Remove(seg)
+			if seg.flags.Contains(header.TCPFlagFin) {
+				// The FIN occupies sequence space but carries no data.
+				acked--
+			} else {
+				removed++
+			}
 
 			// If SACK is enabled then only reduce outstanding if
 			// the segment was not previously SACKED as these have
@@ -1776,7 +1791,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		}
 
 		// Update the send buffer usage and notify potential waiters.
-		s.ep.updateSndBufferUsage(int(acked))
+		s.ep.updateSndBufferUsage(int(acked), removed)
 
 		// It is possible for s.outstanding to drop below zero if we get
 		// a retransmit timeout, reset outstanding to zero but later
