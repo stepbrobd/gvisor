@@ -171,6 +171,12 @@ type sender struct {
 	// +checklocks:ep.mu
 	writeList protectedWriteList
 
+	// spaceFreed is set when the send buffer has regained space while at
+	// least half of it was used, until writers are notified.
+	//
+	// +checklocks:ep.mu
+	spaceFreed bool
+
 	// resendTimer is used for RTOs.
 	resendTimer timer `state:"nosave"`
 
@@ -748,6 +754,9 @@ func (s *sender) splitSeg(seg *segment, size int) {
 	nSeg.pkt.Data().TrimFront(size)
 	nSeg.sequenceNumber.UpdateForward(seqnum.Size(size))
 	s.writeList.InsertAfter(seg, nSeg)
+	s.ep.sndQueueInfo.sndQueueMu.Lock()
+	s.ep.sndQueueInfo.segments++
+	s.ep.sndQueueInfo.sndQueueMu.Unlock()
 
 	// The segment being split does not carry PUSH flag because it is
 	// followed by the newly split segment.
@@ -902,6 +911,7 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 			// triggering bugs in poorly written DNS
 			// implementations.
 			var nextTooBig bool
+			merged := 0
 			for nSeg := seg.Next(); nSeg != nil && nSeg.payloadSize() != 0; nSeg = seg.Next() {
 				if seg.payloadSize()+nSeg.payloadSize() > available {
 					nextTooBig = true
@@ -910,6 +920,10 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 				seg.merge(nSeg)
 				s.writeList.Remove(nSeg)
 				nSeg.DecRef()
+				merged++
+			}
+			if merged != 0 {
+				s.ep.updateSndBufferUsage(0, merged)
 			}
 			if !nextTooBig {
 				nagle := s.Outstanding > 0 && s.ep.ops.GetDelayOption() &&
@@ -933,6 +947,14 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 						// the available window, and Nagle's precedence over CORK.
 						if nagle {
 							return false
+						}
+						// A segment that fills the send buffer cannot grow to a
+						// full MSS. Only the cork timer could send it, and that
+						// timer may not be armed.
+						if seg.payloadSize()+sendSegmentOverhead >= s.ep.getSendBufferSize() {
+							s.startCork = false
+							s.corkTimer.disable()
+							break
 						}
 						if !s.startCork {
 							s.startCork = true
@@ -1713,6 +1735,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		acked := s.SndUna.Size(ack)
 		s.SndUna = ack
 		ackLeft := acked
+		removed := 0
 		originalOutstanding := s.Outstanding
 		for ackLeft > 0 {
 			// We use logicalLen here because we can have FIN
@@ -1744,6 +1767,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			}
 
 			s.writeList.Remove(seg)
+			if seg.payloadSize() != 0 {
+				removed++
+			}
 
 			// If SACK is enabled then only reduce outstanding if
 			// the segment was not previously SACKED as these have
@@ -1782,8 +1808,11 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			}
 		}
 
-		// Update the send buffer usage and notify potential waiters.
-		s.ep.updateSndBufferUsage(int(acked))
+		// Update the send buffer usage and notify potential waiters. They can
+		// then wake up while the data that this ACK allows is sent. If no other
+		// ACK is due after that, handleSegmentLocked can still notify them.
+		s.ep.updateSndBufferUsage(int(acked), removed)
+		s.ep.maybeWakeupWriters(true /* ackDue */)
 
 		// It is possible for s.outstanding to drop below zero if we get
 		// a retransmit timeout, reset outstanding to zero but later
