@@ -7067,6 +7067,15 @@ func TestPathMTUDiscovery(t *testing.T) {
 	// See retransmitted packets. None exceeding the new max.
 	sizes = []int{newMaxPayload, maxPayload - newMaxPayload, newMaxPayload, maxPayload - newMaxPayload, writeSize - 2*maxPayload}
 	receivePackets(c, sizes, -1, uint32(c.IRS)+1)
+
+	// The smaller MTU must also apply to new data after recovery.
+	c.SendAck(context.TestInitialSequenceNumber+1, writeSize)
+	c.Stack().Pause()
+	c.Stack().Resume()
+	if _, err := c.EP.Write(bytes.NewReader(data[:maxPayload]), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write after MTU change: %s", err)
+	}
+	receivePackets(c, []int{newMaxPayload, maxPayload - newMaxPayload}, -1, uint32(c.IRS)+1+writeSize)
 }
 
 func TestTCPEndpointProbe(t *testing.T) {
