@@ -2817,6 +2817,66 @@ func TestFullWindowReceive(t *testing.T) {
 	)
 }
 
+func TestZeroWindowACK(t *testing.T) {
+	for _, fin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fin=%t", fin), func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    clock,
+			})
+			defer c.Cleanup()
+			const size = 30000
+			c.CreateConnected(context.TestInitialSequenceNumber, size, size)
+			seq, wnd := sendInWindow(t, c, make([]byte, size), context.TestInitialSequenceNumber+1, size)
+			if wnd != 0 {
+				t.Fatalf("window = %d, want 0", wnd)
+			}
+
+			if fin {
+				if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+					t.Fatalf("Shutdown: %s", err)
+				}
+			} else if _, err := c.EP.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write: %s", err)
+			}
+			c.GetPacket().Release()
+
+			// A probe can acknowledge our data or FIN without advancing RCV.NXT.
+			c.SendPacket([]byte{2}, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: c.Port,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  seq,
+				AckNum:  c.IRS + 2,
+				RcvWnd:  size,
+			})
+			b := c.GetPacket()
+			defer b.Release()
+			checker.IPv4(t, b, checker.TCP(checker.TCPAckNum(uint32(seq)), checker.TCPWindow(0)))
+			c.Stack().Pause()
+			c.Stack().Resume()
+			if fin {
+				if got := tcp.EndpointState(c.EP.State()); got != tcp.StateFinWait2 {
+					t.Errorf("state = %s, want FIN-WAIT-2", got)
+				}
+			} else {
+				// ACKed data must not be retransmitted.
+				var info tcpip.TCPInfoOption
+				if err := c.EP.GetSockOpt(&info); err != nil {
+					t.Fatalf("GetSockOpt: %s", err)
+				}
+				clock.Advance(info.RTO)
+				if b := c.GetPacketNonBlocking(); b != nil {
+					b.Release()
+					t.Error("retransmitted acknowledged data")
+				}
+			}
+		})
+	}
+}
+
 func TestSmallReceiveBufferReadiness(t *testing.T) {
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},

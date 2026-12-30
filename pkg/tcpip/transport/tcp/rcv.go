@@ -420,9 +420,15 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 		return true
 	}
 
-	// Handle ACK (not FIN-ACK, which we handled above) during one of the
-	// shutdown states. These completions require that our FIN was sent;
-	// without finSent a data ACK would be mistaken for a FIN ACK.
+	r.handleFINAcked(s)
+	return true
+}
+
+// handleFINAcked handles an ACK of our FIN. A queued FIN may still be
+// waiting for the send window to open, so check that it was sent.
+//
+// +checklocks:r.ep.mu
+func (r *receiver) handleFINAcked(s *segment) {
 	if s.flags.Contains(header.TCPFlagAck) && r.ep.snd.finSent && s.ackNumber == r.ep.snd.SndNxt {
 		switch r.ep.EndpointState() {
 		case StateFinWait1:
@@ -438,8 +444,6 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 			r.ep.transitionToStateCloseLocked()
 		}
 	}
-
-	return true
 }
 
 // updateRTT estimates a receiver-side RTT for receive-buffer autotuning, based
@@ -592,10 +596,13 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 		duplicate = header.SACKBlock{Start: segSeq, End: segSeq.Add(min(s.logicalLen(), segSeq.Size(r.RcvNxt)))}
 	}
 
-	// If the sequence number range is outside the acceptable range, just
-	// send an ACK and stop further processing of the segment.
-	// This is according to RFC 793, page 68.
 	if !r.acceptable(segSeq, segLen) {
+		// At a zero window, process a valid ACK at RCV.NXT without
+		// accepting the data or FIN (RFC 9293 section 3.10.7.4).
+		// Check the window before sending our ACK can change it.
+		acceptACK := !r.closed && segSeq == r.RcvNxt && r.currentWindow() == 0 &&
+			r.ep.snd.SndUna.LessThanEq(s.ackNumber) && s.ackNumber.LessThanEq(r.ep.snd.SndNxt)
+
 		// A zero-window probe at RCV.NXT is not acceptable, but RFC 7323
 		// section 4.3 rule 2 still updates TS.Recent from it so the ACK
 		// echoes the probe's TSval.
@@ -606,6 +613,11 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 			r.ep.snd.sendDSACK(duplicate)
 		} else {
 			r.ep.snd.maybeSendOutOfWindowAck(s)
+		}
+		if acceptACK {
+			r.lastRcvdAckTime = s.rcvdTime
+			r.handleFINAcked(s)
+			return false, nil
 		}
 		return true, nil
 	}
