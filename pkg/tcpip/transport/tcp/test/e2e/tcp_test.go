@@ -2817,6 +2817,337 @@ func TestFullWindowReceive(t *testing.T) {
 	)
 }
 
+// fillReceiveWindow sends data that the endpoint does not read. If untilZero
+// is false, it sends only the first segment. It returns RCV.NXT and the window
+// from the last ACK.
+func fillReceiveWindow(t *testing.T, c *context.Context, scale uint8, first int, untilZero bool) (seqnum.Value, seqnum.Size) {
+	t.Helper()
+	const maxSegment = 50000
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	for n := first; ; {
+		c.SendPacket(make([]byte, n), &context.Headers{
+			SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagAck,
+			SeqNum: seq, AckNum: c.IRS.Add(1), RcvWnd: 30000,
+		})
+		seq = seq.Add(seqnum.Size(n))
+		b := c.GetPacket()
+		h := header.TCP(header.IPv4(b.AsSlice()).Payload())
+		ack, wnd := seqnum.Value(h.AckNumber()), seqnum.Size(h.WindowSize())<<scale
+		b.Release()
+		if ack != seq {
+			t.Fatalf("ACK after %d bytes = %d, want %d", n, ack, seq)
+		}
+		if !untilZero || wnd == 0 {
+			return seq, wnd
+		}
+		n = min(maxSegment, int(wnd))
+	}
+}
+
+func TestZeroWindowACK(t *testing.T) {
+	const (
+		rcvBuf       = 30000
+		scaledRcvBuf = 65535 * 10
+		scale        = 5
+		peerWnd      = 30000
+	)
+	for _, test := range []struct {
+		name    string
+		scale   uint8
+		open    bool
+		sent    int
+		payload int
+		// seq is relative to the right edge of the window. The edge is
+		// RCV.NXT when the window is zero.
+		seq seqnum.Value
+		// ack is relative to SND.UNA.
+		ack       seqnum.Value
+		processed bool
+	}{
+		{name: "data", sent: 10, payload: 4, ack: 10, processed: true},
+		{name: "data with scaled window", scale: scale, sent: 10, payload: 4, ack: 10, processed: true},
+		{name: "partial ACK", sent: 10, payload: 4, ack: 6, processed: true},
+		{name: "window update", sent: 10, payload: 4, processed: true},
+		{name: "ACK past SND.NXT", sent: 10, payload: 4, ack: 11},
+		{name: "ACK below SND.UNA", sent: 10, payload: 4, ack: ^seqnum.Value(0)},
+		{name: "ACK half the sequence space away", payload: 4, ack: 1 << 31},
+		{name: "segment before RCV.NXT", sent: 10, seq: ^seqnum.Value(0), ack: 10},
+		{name: "segment past the window", sent: 10, seq: 1, ack: 10},
+		{name: "data past the window", sent: 10, payload: 4, seq: 4, ack: 10},
+		{name: "segment far past the window", sent: 10, seq: 1 << 30, ack: 10},
+		{name: "segment past the scaled window", scale: scale, sent: 10, seq: 1, ack: 10},
+		{name: "segment past an open window", open: true, sent: 10, seq: 1, ack: 10},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			type sequence struct {
+				una, rcvNxt seqnum.Value
+				wnd         seqnum.Size
+			}
+			states := make(chan sequence, 1)
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    faketime.NewManualClock(),
+				Probe: func(state *tcp.TCPEndpointState) {
+					select {
+					case <-states:
+					default:
+					}
+					states <- sequence{una: state.Sender.SndUna, rcvNxt: state.Receiver.RcvNxt, wnd: state.Sender.SndWnd}
+				},
+			})
+			defer c.Cleanup()
+
+			first := rcvBuf
+			if test.scale != 0 {
+				first = 50000
+				c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, peerWnd, scaledRcvBuf, []byte{
+					header.TCPOptionWS, 3, 0, header.TCPOptionNOP,
+				})
+			} else {
+				c.CreateConnected(context.TestInitialSequenceNumber, peerWnd, rcvBuf)
+			}
+			if test.open {
+				first /= 2
+			}
+			rcvNxt, wnd := fillReceiveWindow(t, c, test.scale, first, !test.open)
+			if test.open != (wnd != 0) {
+				t.Fatalf("window = %d, want open %t", wnd, test.open)
+			}
+			if test.sent != 0 {
+				if _, err := c.EP.Write(bytes.NewReader(make([]byte, test.sent)), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write: %s", err)
+				}
+				c.GetPacket().Release()
+			}
+
+			una := c.IRS.Add(1)
+			c.SendPacket(make([]byte, test.payload), &context.Headers{
+				SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagAck,
+				SeqNum: rcvNxt.Add(wnd) + test.seq, AckNum: una + test.ack, RcvWnd: peerWnd / 2,
+			})
+			// The segment is not acceptable, so it always elicits an ACK.
+			b := c.GetPacket()
+			defer b.Release()
+			checker.IPv4(t, b, checker.PayloadLen(header.TCPMinimumSize), checker.TCP(
+				checker.TCPSeqNum(uint32(una)+uint32(test.sent)),
+				checker.TCPAckNum(uint32(rcvNxt)),
+				checker.TCPWindow(uint16(wnd>>test.scale)),
+			))
+			c.Stack().Pause()
+			c.Stack().Resume()
+
+			wantUna, wantWnd := una, seqnum.Size(peerWnd)
+			if test.processed {
+				wantUna, wantWnd = una+test.ack, peerWnd/2
+			}
+			if got, want := <-states, (sequence{una: wantUna, rcvNxt: rcvNxt, wnd: wantWnd}); got != want {
+				t.Errorf("SND.UNA, RCV.NXT and SND.WND = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestZeroWindowACKOfFIN(t *testing.T) {
+	const rcvBuf = 30000
+	for _, test := range []struct {
+		name    string
+		peerFIN bool
+		want    tcp.EndpointState
+	}{
+		{name: "FIN-WAIT-1", want: tcp.StateFinWait2},
+		// The segment is past the peer's FIN, so its ACK is not processed.
+		{name: "LAST-ACK", peerFIN: true, want: tcp.StateLastAck},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+			defer c.Cleanup()
+			c.CreateConnected(context.TestInitialSequenceNumber, 30000, rcvBuf)
+			seq, _ := fillReceiveWindow(t, c, 0, rcvBuf, true)
+			if test.peerFIN {
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagAck | header.TCPFlagFin,
+					SeqNum: seq, AckNum: c.IRS.Add(1), RcvWnd: 30000,
+				})
+				seq++
+				c.GetPacket().Release()
+			}
+			if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+				t.Fatalf("Shutdown: %s", err)
+			}
+			c.GetPacket().Release()
+
+			c.SendPacket([]byte{1}, &context.Headers{
+				SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagAck,
+				SeqNum: seq, AckNum: c.IRS.Add(2), RcvWnd: 30000,
+			})
+			b := c.GetPacket()
+			defer b.Release()
+			checker.IPv4(t, b, checker.TCP(checker.TCPAckNum(uint32(seq)), checker.TCPWindow(0)))
+			c.Stack().Pause()
+			c.Stack().Resume()
+			if got := tcp.EndpointState(c.EP.State()); got != test.want {
+				t.Errorf("state = %s, want %s", got, test.want)
+			}
+
+			// The FIN is retransmitted only if its ACK was not processed.
+			clock.Advance(2 * time.Second)
+			c.Stack().Pause()
+			c.Stack().Resume()
+			p := c.GetPacketNonBlocking()
+			if p != nil {
+				defer p.Release()
+			}
+			if got := p != nil; got != test.peerFIN {
+				t.Errorf("FIN retransmitted = %t, want %t", got, test.peerFIN)
+			}
+		})
+	}
+}
+
+func TestZeroWindowDataWithFIN(t *testing.T) {
+	const rcvBuf = 30000
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: faketime.NewManualClock()})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, rcvBuf)
+	seq, _ := fillReceiveWindow(t, c, 0, rcvBuf, true)
+	data := []byte{1, 2, 3, 4}
+	send := func(wantAck seqnum.Value) {
+		t.Helper()
+		c.SendPacket(data, &context.Headers{
+			SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagAck | header.TCPFlagFin,
+			SeqNum: seq, AckNum: c.IRS.Add(1), RcvWnd: 30000,
+		})
+		b := c.GetPacket()
+		defer b.Release()
+		checker.IPv4(t, b, checker.TCP(checker.TCPAckNum(uint32(wantAck))))
+	}
+	read := func() ([]byte, tcpip.Error) {
+		var buf bytes.Buffer
+		for {
+			if _, err := c.EP.Read(&buf, tcpip.ReadOptions{}); err != nil {
+				return buf.Bytes(), err
+			}
+		}
+	}
+
+	// The zero window drops the FIN together with the data before it.
+	send(seq)
+	if got, err := read(); len(got) != rcvBuf || !cmp.Equal(err, &tcpip.ErrWouldBlock{}) {
+		t.Fatalf("Read = (%d bytes, %v), want (%d bytes, ErrWouldBlock)", len(got), err, rcvBuf)
+	}
+	c.GetPacket().Release()
+
+	// Reading opened the window, so the retransmission is accepted.
+	send(seq.Add(seqnum.Size(len(data) + 1)))
+	if got, err := read(); !bytes.Equal(got, data) || !cmp.Equal(err, &tcpip.ErrClosedForReceive{}) {
+		t.Fatalf("Read = (%v, %v), want (%v, ErrClosedForReceive)", got, err, data)
+	}
+}
+
+func TestZeroWindowACKSendsData(t *testing.T) {
+	const rcvBuf = 30000
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: faketime.NewManualClock()})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, rcvBuf)
+	seq, _ := fillReceiveWindow(t, c, 0, rcvBuf, true)
+	send := func(payload []byte, acked, wnd seqnum.Size) {
+		c.SendPacket(payload, &context.Headers{
+			SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagAck,
+			SeqNum: seq, AckNum: c.IRS.Add(1 + acked), RcvWnd: wnd,
+		})
+		c.Stack().Pause()
+		c.Stack().Resume()
+	}
+	// packets returns the payload size of each packet sent so far.
+	packets := func() (sizes []int) {
+		for b := c.GetPacketNonBlocking(); b != nil; b = c.GetPacketNonBlocking() {
+			sizes = append(sizes, len(header.TCP(header.IPv4(b.AsSlice()).Payload()).Payload()))
+			b.Release()
+		}
+		return sizes
+	}
+
+	// Both windows are zero.
+	send(nil, 0, 0)
+	const size = 10
+	if _, err := c.EP.Write(bytes.NewReader(make([]byte, size)), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write: %s", err)
+	}
+	if got := packets(); len(got) != 0 {
+		t.Fatalf("sent packets with payload sizes %v into a zero window", got)
+	}
+	send([]byte{1}, 0, 30000)
+	if got, want := packets(), []int{0, size}; !cmp.Equal(got, want) {
+		t.Fatalf("after a window update, sent payload sizes %v, want %v", got, want)
+	}
+
+	// Repeated probes carry data, so they are not duplicate ACKs.
+	for range 5 {
+		send([]byte{1}, size/2, 30000)
+	}
+	for _, got := range packets() {
+		if got != 0 {
+			t.Errorf("retransmitted %d bytes after repeated probes", got)
+		}
+	}
+}
+
+// TestZeroWindowACKUserTimeout checks that the user timeout counts from an ACK
+// that arrives with data that a zero window does not accept.
+func TestZeroWindowACKUserTimeout(t *testing.T) {
+	const (
+		rcvBuf      = 30000
+		idle        = 10 * time.Second
+		userTimeout = 25 * time.Second
+	)
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, rcvBuf)
+	keepaliveIdle, keepaliveInterval, uto := tcpip.KeepaliveIdleOption(idle), tcpip.KeepaliveIntervalOption(idle), tcpip.TCPUserTimeoutOption(userTimeout)
+	for _, opt := range []tcpip.SettableSocketOption{&keepaliveIdle, &keepaliveInterval, &uto} {
+		if err := c.EP.SetSockOpt(opt); err != nil {
+			t.Fatalf("SetSockOpt(%T): %s", opt, err)
+		}
+	}
+	c.EP.SocketOptions().SetKeepAlive(true)
+	seq, _ := fillReceiveWindow(t, c, 0, rcvBuf, true)
+
+	settle := func() {
+		c.Stack().Pause()
+		c.Stack().Resume()
+	}
+	keepalive := func() {
+		t.Helper()
+		settle()
+		clock.Advance(idle)
+		b := c.GetPacket()
+		defer b.Release()
+		checker.IPv4(t, b, checker.PayloadLen(header.TCPMinimumSize), checker.TCP(
+			checker.TCPSeqNum(uint32(c.IRS)),
+			checker.TCPAckNum(uint32(seq)),
+		))
+	}
+	keepalive()
+	clock.Advance(2 * time.Second)
+	c.SendPacket([]byte{1}, &context.Headers{
+		SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagAck,
+		SeqNum: seq, AckNum: c.IRS.Add(1), RcvWnd: 30000,
+	})
+	c.GetPacket().Release()
+
+	// The second of these keepalives is due 32 seconds after the peer's
+	// last acceptable segment and 20 seconds after its last ACK.
+	keepalive()
+	keepalive()
+	settle()
+	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
+		t.Errorf("state = %s, want %s", got, want)
+	}
+}
+
 func TestSmallReceiveBufferReadiness(t *testing.T) {
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},

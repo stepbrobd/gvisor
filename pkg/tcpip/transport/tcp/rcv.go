@@ -421,8 +421,17 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 	}
 
 	// Handle ACK (not FIN-ACK, which we handled above) during one of the
-	// shutdown states. These completions require that our FIN was sent;
-	// without finSent a data ACK would be mistaken for a FIN ACK.
+	// shutdown states.
+	r.handleFINAcked(s)
+	return true
+}
+
+// handleFINAcked completes a shutdown state if s acknowledges our FIN. These
+// completions require that our FIN was sent; without finSent a data ACK would
+// be mistaken for a FIN ACK.
+//
+// +checklocks:r.ep.mu
+func (r *receiver) handleFINAcked(s *segment) {
 	if s.flags.Contains(header.TCPFlagAck) && r.ep.snd.finSent && s.ackNumber == r.ep.snd.SndNxt {
 		switch r.ep.EndpointState() {
 		case StateFinWait1:
@@ -438,8 +447,6 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 			r.ep.transitionToStateCloseLocked()
 		}
 	}
-
-	return true
 }
 
 // updateRTT estimates a receiver-side RTT for receive-buffer autotuning, based
@@ -592,9 +599,9 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 		duplicate = header.SACKBlock{Start: segSeq, End: segSeq.Add(min(s.logicalLen(), segSeq.Size(r.RcvNxt)))}
 	}
 
-	// If the sequence number range is outside the acceptable range, just
-	// send an ACK and stop further processing of the segment.
-	// This is according to RFC 793, page 68.
+	// If the sequence number range is outside the acceptable range, send an
+	// ACK and stop further processing of the segment, except for a valid ACK
+	// at a zero window (RFC 9293 section 3.10.7.4).
 	if !r.acceptable(segSeq, segLen) {
 		// A zero-window probe at RCV.NXT is not acceptable, but RFC 7323
 		// section 4.3 rule 2 still updates TS.Recent from it so the ACK
@@ -607,7 +614,14 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 		} else {
 			r.ep.snd.maybeSendOutOfWindowAck(s)
 		}
-		return true, nil
+		// Until the peer's FIN arrives, only a zero window rejects a segment at
+		// RCV.NXT. Drop its data, but process its ACK if that is valid.
+		if r.closed || segSeq != r.RcvNxt || !s.ackNumber.InRange(r.ep.snd.SndUna, r.ep.snd.SndNxt+1) {
+			return true, nil
+		}
+		r.lastRcvdAckTime = s.rcvdTime
+		r.handleFINAcked(s)
+		return false, nil
 	}
 
 	if state != StateEstablished {
