@@ -435,6 +435,8 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 		case StateClosing:
 			r.ep.setEndpointState(StateTimeWait)
 		case StateLastAck:
+			// Closing skips the sender's normal ACK processing.
+			r.ep.snd.SndUna = s.ackNumber
 			r.ep.transitionToStateCloseLocked()
 		}
 	}

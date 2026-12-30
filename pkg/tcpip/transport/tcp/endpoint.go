@@ -1774,6 +1774,7 @@ func (e *Endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 		return 0, err
 	}
 
+	e.snd.writeEnd.UpdateForward(seqnum.Size(n))
 	e.sendData(nextSeg)
 	return int64(n), nil
 }
@@ -2276,19 +2277,13 @@ func (e *Endpoint) GetSockOptInt(opt tcpip.SockOptInt) (int, tcpip.Error) {
 	case tcpip.SendQueueSizeOption:
 		e.LockUser()
 		defer e.UnlockUser()
-		e.sndQueueInfo.sndQueueMu.Lock()
-		defer e.sndQueueInfo.sndQueueMu.Unlock()
-		switch e.EndpointState() {
-		case StateListen:
+		if e.EndpointState() == StateListen {
 			return 0, &tcpip.ErrInvalidEndpointState{}
-		case StateEstablished, StateCloseWait:
-			return e.sndQueueInfo.SndBufUsed, nil
-		case StateFinWait1, StateClosing, StateLastAck:
-			// TIOCOUTQ also counts the unacknowledged FIN.
-			return e.sndQueueInfo.SndBufUsed + 1, nil
-		default:
+		}
+		if e.snd == nil {
 			return 0, nil
 		}
+		return int(e.snd.SndUna.Size(e.snd.writeEnd)), nil
 
 	case tcpip.IPv4TTLOption:
 		e.LockUser()
@@ -2799,6 +2794,7 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 			// not yet transmitted when the write queue is blocked.
 			s := newOutgoingSegment(e.TransportEndpointInfo.ID, e.stack.Clock(), buffer.Buffer{}, e.ops.GetMark())
 			e.snd.writeList.PushBack(s)
+			e.snd.writeEnd++
 			e.updateConnDirectionState(connDirectionStateSndClosed)
 			switch e.EndpointState() {
 			case StateCloseWait:

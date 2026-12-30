@@ -739,8 +739,9 @@ const (
 	// number of unread bytes in the input buffer should be returned.
 	ReceiveQueueSizeOption
 
-	// SendQueueSizeOption is used in GetSockOptInt to specify that the
-	// number of unread bytes in the output buffer should be returned.
+	// SendQueueSizeOption requests the output queue size in bytes.
+	// TCP counts unacknowledged sequence space, including unsent data
+	// and a queued FIN. A reset does not acknowledge queued data.
 	SendQueueSizeOption
 
 	// IPv4TTLOption is used by SetSockOptInt/GetSockOptInt to control the default

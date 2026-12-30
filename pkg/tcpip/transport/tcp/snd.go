@@ -127,6 +127,12 @@ type sender struct {
 	// queued behind blocked data; finSent guards closing ACK completions.
 	finSent bool
 
+	// writeEnd is the sequence number after all data and FIN queued by
+	// the application. A reset discards the queue without acknowledging it.
+	//
+	// +checklocks:ep.mu
+	writeEnd seqnum.Value
+
 	// smallSegmentEnd is the sequence number after the last newly sent
 	// partial-MSS segment, including a partial tail in a GSO packet. Minshall's
 	// variant of Nagle holds another small segment until this one is ACKed.
@@ -314,6 +320,7 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 			},
 			RTO: 1 * time.Second,
 		},
+		writeEnd:        iss + 1,
 		smallSegmentEnd: iss + 1,
 		writeList: protectedWriteList{
 			set: make(map[*segment]struct{}),

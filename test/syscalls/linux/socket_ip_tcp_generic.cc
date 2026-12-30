@@ -512,6 +512,97 @@ TEST_P(TCPSocketPairTest, SetTCPCork) {
   EXPECT_EQ(get, kSockOptOff);
 }
 
+TEST(TcpConnectTest, TIOCOUTQBeforeConnect) {
+  auto sock = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  int queued = -1;
+  ASSERT_THAT(ioctl(sock.get(), TIOCOUTQ, &queued), SyscallSucceeds());
+  EXPECT_EQ(queued, 0);
+
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_THAT(bind(sock.get(), AsSockAddr(&addr), sizeof(addr)),
+              SyscallSucceeds());
+  queued = -1;
+  ASSERT_THAT(ioctl(sock.get(), TIOCOUTQ, &queued), SyscallSucceeds());
+  EXPECT_EQ(queued, 0);
+  ASSERT_THAT(listen(sock.get(), 1), SyscallSucceeds());
+  EXPECT_THAT(ioctl(sock.get(), TIOCOUTQ, &queued),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(TcpConnectTest, TIOCOUTQPendingFINAndReset) {
+  // Keep the receiver's window smaller than the write so that the FIN
+  // stays queued until the receiver reads.
+  auto listener = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  constexpr int kReceiveBuffer = 4096;
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_RCVBUF, &kReceiveBuffer,
+                         sizeof(kReceiveBuffer)),
+              SyscallSucceeds());
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), sizeof(addr)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  socklen_t len = sizeof(addr);
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+  auto sender = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  constexpr int kBytes = 65536;
+  ASSERT_THAT(
+      setsockopt(sender.get(), SOL_SOCKET, SO_SNDBUF, &kBytes, sizeof(kBytes)),
+      SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(connect)(sender.get(), AsSockAddr(&addr), len),
+              SyscallSucceeds());
+  auto receiver =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener.get(), nullptr, nullptr));
+  std::vector<char> data(kBytes);
+  ASSERT_THAT(
+      RetryEINTR(send)(sender.get(), data.data(), data.size(), MSG_DONTWAIT),
+      SyscallSucceedsWithValue(kBytes));
+  ASSERT_THAT(shutdown(sender.get(), SHUT_WR), SyscallSucceeds());
+
+  // Once the peer has acknowledged the bytes in its receive queue, the
+  // remaining sequence space includes one byte for the FIN.
+  const absl::Time deadline =
+      absl::Now() + absl::Milliseconds(kPositiveTimeoutMs);
+  int unread = -1;
+  int queued = -1;
+  do {
+    absl::SleepFor(absl::Milliseconds(10));
+    ASSERT_THAT(ioctl(receiver.get(), FIONREAD, &unread), SyscallSucceeds());
+    ASSERT_THAT(ioctl(sender.get(), TIOCOUTQ, &queued), SyscallSucceeds());
+  } while ((unread == 0 || unread + queued != kBytes + 1) &&
+           absl::Now() < deadline);
+  ASSERT_GT(unread, 0);
+  ASSERT_LT(unread, kBytes);
+  ASSERT_EQ(queued, kBytes - unread + 1);
+
+  // Resetting the connection discards the queue without acknowledging it.
+  const int outstanding = queued;
+  const linger reset = {.l_onoff = 1, .l_linger = 0};
+  ASSERT_THAT(
+      setsockopt(receiver.get(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)),
+      SyscallSucceeds());
+  ASSERT_THAT(close(receiver.release()), SyscallSucceeds());
+  pollfd pfd = {sender.get(), POLLHUP, 0};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kPositiveTimeoutMs),
+              SyscallSucceedsWithValue(1));
+  ASSERT_NE(pfd.revents & POLLHUP, 0);
+  queued = -1;
+  ASSERT_THAT(ioctl(sender.get(), TIOCOUTQ, &queued), SyscallSucceeds());
+  EXPECT_EQ(queued, outstanding);
+  int err;
+  len = sizeof(err);
+  ASSERT_THAT(getsockopt(sender.get(), SOL_SOCKET, SO_ERROR, &err, &len),
+              SyscallSucceeds());
+  EXPECT_EQ(err, ECONNRESET);
+  queued = -1;
+  ASSERT_THAT(ioctl(sender.get(), TIOCOUTQ, &queued), SyscallSucceeds());
+  EXPECT_EQ(queued, outstanding);
+}
+
 TEST_P(TCPSocketPairTest, TCPCork) {
   // Disable save on this test, this test checks if the data is not recv'd by
   // the receiver after enabling TCP_CORK when the size of the packet < MSS.
@@ -1650,6 +1741,10 @@ TEST_P(TCPSocketPairTest, CloseWithLingerOptionInFinWait2) {
     state = info.tcpi_state;
   } while (state != TCP_FIN_WAIT2 && absl::Now() < deadline);
   ASSERT_EQ(state, TCP_FIN_WAIT2);
+
+  int queued = -1;
+  ASSERT_THAT(ioctl(sockets->first_fd(), TIOCOUTQ, &queued), SyscallSucceeds());
+  EXPECT_EQ(queued, 0);
 
   // The peer is still open, but close() returns at once.
   const DisableSave disable_save;  // Timing-related.

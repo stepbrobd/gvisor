@@ -3889,27 +3889,77 @@ func TestSendQueueSize(t *testing.T) {
 	c.Connect(context.TestInitialSequenceNumber, 0, nil)
 	check(0)
 	data := []byte{1, 2, 3}
-	if _, err := c.EP.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil {
-		t.Fatalf("Write: %s", err)
+	if n, err := c.EP.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil || n != int64(len(data)) {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(data))
 	}
 	check(len(data))
+	if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+		t.Fatalf("Shutdown: %s", err)
+	}
+	check(len(data) + 1)
+
+	// Opening the window sends both data and FIN without acknowledging them.
 	ack(0)
 	c.GetPacket().Release()
-	check(len(data))
+	c.GetPacket().Release()
+	check(len(data) + 1)
 	ack(1)
-	check(len(data) - 1)
+	check(len(data))
 	ack(len(data))
-	check(0)
+	check(1)
 
+	// Data beyond a receive gap acknowledges the FIN before FIN-WAIT-1 ends.
+	c.SendPacket([]byte{1}, &context.Headers{
+		SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagAck,
+		SeqNum: context.TestInitialSequenceNumber + 2, AckNum: c.IRS.Add(seqnum.Size(len(data) + 2)), RcvWnd: 30000,
+	})
+	c.Stack().Pause()
+	c.Stack().Resume()
+	check(0)
+}
+
+func TestSendQueueSizeLastAck(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: faketime.NewManualClock()})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1)
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagFin | header.TCPFlagAck,
+		SeqNum: context.TestInitialSequenceNumber + 1, AckNum: c.IRS + 1, RcvWnd: 30000,
+	})
+	c.GetPacket().Release()
 	if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
 		t.Fatalf("Shutdown: %s", err)
 	}
 	c.GetPacket().Release()
-	check(1)
-	ack(len(data) + 1)
-	check(0)
-	c.EP.Close()
-	check(0)
+	c.SendAck(context.TestInitialSequenceNumber+2, 1)
+	c.Stack().Pause()
+	c.Stack().Resume()
+	if got, err := c.EP.GetSockOptInt(tcpip.SendQueueSizeOption); err != nil || got != 0 {
+		t.Fatalf("GetSockOptInt after final ACK = (%d, %v), want (0, nil)", got, err)
+	}
+}
+
+func TestSendQueueSizeAfterReset(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: faketime.NewManualClock()})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1)
+	data := []byte{1, 2, 3}
+	if _, err := c.EP.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write: %s", err)
+	}
+	c.GetPacket().Release()
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort, DstPort: c.Port, Flags: header.TCPFlagRst,
+		SeqNum: context.TestInitialSequenceNumber + 1,
+	})
+	c.Stack().Pause()
+	c.Stack().Resume()
+	if got := tcp.EndpointState(c.EP.State()); got != tcp.StateError {
+		t.Fatalf("state after reset = %s, want ERROR", got)
+	}
+	if got, err := c.EP.GetSockOptInt(tcpip.SendQueueSizeOption); err != nil || got != len(data) {
+		t.Fatalf("GetSockOptInt after reset = (%d, %v), want (%d, nil)", got, err, len(data))
+	}
 }
 
 func TestSendQueueSizeListener(t *testing.T) {
@@ -3921,6 +3971,30 @@ func TestSendQueueSizeListener(t *testing.T) {
 	}
 	if _, err := c.EP.GetSockOptInt(tcpip.SendQueueSizeOption); !cmp.Equal(err, &tcpip.ErrInvalidEndpointState{}) {
 		t.Errorf("GetSockOptInt(SendQueueSizeOption): got %v, want ErrInvalidEndpointState", err)
+	}
+}
+
+func TestSendQueueSizeAfterRestore(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: faketime.NewManualClock()})
+	defer c.Cleanup()
+	c.Stack().SetAllowLiveTCPMigration(true)
+	c.Stack().SetRemoveConf(true)
+	c.CreateConnected(context.TestInitialSequenceNumber, 0, -1)
+	data := []byte{1, 2, 3}
+	if _, err := c.EP.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write: %s", err)
+	}
+	if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+		t.Fatalf("Shutdown: %s", err)
+	}
+	restored, _ := saveAndRestore(t, c)
+	endpoints := restored.RegisteredEndpoints()
+	if len(endpoints) != 1 {
+		t.Fatalf("restored %d endpoints, want 1", len(endpoints))
+	}
+	ep := endpoints[0].(tcpip.Endpoint)
+	if got, err := ep.GetSockOptInt(tcpip.SendQueueSizeOption); err != nil || got != len(data)+1 {
+		t.Fatalf("GetSockOptInt after restore = (%d, %v), want (%d, nil)", got, err, len(data)+1)
 	}
 }
 
