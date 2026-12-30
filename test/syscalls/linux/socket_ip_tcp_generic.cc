@@ -528,6 +528,10 @@ TEST_P(TCPSocketPairTest, TCPCork) {
   ASSERT_THAT(WriteFd(sockets->first_fd(), kData, sizeof(kData)),
               SyscallSucceedsWithValue(sizeof(kData)));
 
+  int queued = -1;
+  ASSERT_THAT(ioctl(sockets->first_fd(), TIOCOUTQ, &queued), SyscallSucceeds());
+  EXPECT_EQ(queued, static_cast<int>(sizeof(kData)));
+
   ASSERT_NO_FATAL_FAILURE(RecvNoData(sockets->second_fd()));
 
   EXPECT_THAT(setsockopt(sockets->first_fd(), IPPROTO_TCP, TCP_CORK,

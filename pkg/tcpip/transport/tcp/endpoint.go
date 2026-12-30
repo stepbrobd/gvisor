@@ -2273,6 +2273,23 @@ func (e *Endpoint) GetSockOptInt(opt tcpip.SockOptInt) (int, tcpip.Error) {
 	case tcpip.ReceiveQueueSizeOption:
 		return e.readyReceiveSize()
 
+	case tcpip.SendQueueSizeOption:
+		e.LockUser()
+		defer e.UnlockUser()
+		e.sndQueueInfo.sndQueueMu.Lock()
+		defer e.sndQueueInfo.sndQueueMu.Unlock()
+		switch e.EndpointState() {
+		case StateListen:
+			return 0, &tcpip.ErrInvalidEndpointState{}
+		case StateEstablished, StateCloseWait:
+			return e.sndQueueInfo.SndBufUsed, nil
+		case StateFinWait1, StateClosing, StateLastAck:
+			// TIOCOUTQ also counts the unacknowledged FIN.
+			return e.sndQueueInfo.SndBufUsed + 1, nil
+		default:
+			return 0, nil
+		}
+
 	case tcpip.IPv4TTLOption:
 		e.LockUser()
 		v := int(e.ipv4TTL)

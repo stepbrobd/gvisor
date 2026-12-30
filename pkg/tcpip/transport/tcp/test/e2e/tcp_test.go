@@ -3864,6 +3864,66 @@ func TestSimpleSend(t *testing.T) {
 	})
 }
 
+func TestSendQueueSize(t *testing.T) {
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+	c.Create(-1)
+	check := func(want int) {
+		t.Helper()
+		got, err := c.EP.GetSockOptInt(tcpip.SendQueueSizeOption)
+		if err != nil || got != want {
+			t.Fatalf("GetSockOptInt(SendQueueSizeOption) = (%d, %v), want (%d, nil)", got, err, want)
+		}
+	}
+	ack := func(n int) {
+		t.Helper()
+		c.SendAck(context.TestInitialSequenceNumber+1, n)
+		c.Stack().Pause()
+		c.Stack().Resume()
+	}
+	check(0)
+	c.Connect(context.TestInitialSequenceNumber, 0, nil)
+	check(0)
+	data := []byte{1, 2, 3}
+	if _, err := c.EP.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write: %s", err)
+	}
+	check(len(data))
+	ack(0)
+	c.GetPacket().Release()
+	check(len(data))
+	ack(1)
+	check(len(data) - 1)
+	ack(len(data))
+	check(0)
+
+	if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+		t.Fatalf("Shutdown: %s", err)
+	}
+	c.GetPacket().Release()
+	check(1)
+	ack(len(data) + 1)
+	check(0)
+	c.EP.Close()
+	check(0)
+}
+
+func TestSendQueueSizeListener(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.Create(-1)
+	if err := c.EP.Listen(1); err != nil {
+		t.Fatalf("Listen: %s", err)
+	}
+	if _, err := c.EP.GetSockOptInt(tcpip.SendQueueSizeOption); !cmp.Equal(err, &tcpip.ErrInvalidEndpointState{}) {
+		t.Errorf("GetSockOptInt(SendQueueSizeOption): got %v, want ErrInvalidEndpointState", err)
+	}
+}
+
 func TestZeroWindowSend(t *testing.T) {
 	clock := faketime.NewManualClock()
 	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
